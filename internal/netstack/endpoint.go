@@ -6,7 +6,6 @@ import (
 	"gvisor.dev/gvisor/pkg/buffer"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
-	"gvisor.dev/gvisor/pkg/tcpip/link/channel"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
 )
@@ -20,6 +19,7 @@ type PPPEndpoint struct {
 	sendFunc   func([]byte)
 	mtu        uint32
 	linkAddr   tcpip.LinkAddress
+	onClose    func()
 
 	// Inbound channel for packet injection
 	inboundCh chan *stack.PacketBuffer
@@ -33,25 +33,19 @@ func NewPPPEndpoint(sendFunc func([]byte), mtu uint32) *PPPEndpoint {
 		linkAddr:  tcpip.LinkAddress([]byte{0x00, 0x00, 0x00, 0x00, 0x00, 0x01}),
 		inboundCh: make(chan *stack.PacketBuffer, 256),
 	}
-
-	// Start processing inbound packets
 	go ep.processInbound()
-
 	return ep
 }
 
-// InjectInbound injects a raw IP packet from the VPN into the netstack.
-func (e *PPPEndpoint) InjectInbound(ipPacket []byte) {
-	// Create a packet buffer from the raw IP packet
+// InjectIPPacket injects a raw IP packet from the VPN into the netstack.
+func (e *PPPEndpoint) InjectIPPacket(ipPacket []byte) {
 	buf := buffer.MakeWithData(ipPacket)
 	pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{
 		Payload: buf,
 	})
-
 	select {
 	case e.inboundCh <- pkt:
 	default:
-		// Drop if channel is full
 		pkt.DecRef()
 	}
 }
@@ -61,7 +55,6 @@ func (e *PPPEndpoint) processInbound() {
 		e.mu.RLock()
 		d := e.dispatcher
 		e.mu.RUnlock()
-
 		if d != nil {
 			d.DeliverNetworkPacket(ipv4.ProtocolNumber, pkt)
 		}
@@ -69,102 +62,84 @@ func (e *PPPEndpoint) processInbound() {
 	}
 }
 
-// --- stack.LinkEndpoint implementation ---
+// --- stack.LinkEndpoint (NetworkLinkEndpoint + LinkWriter) implementation ---
 
-// MTU implements stack.LinkEndpoint.
-func (e *PPPEndpoint) MTU() uint32 {
-	return e.mtu
+func (e *PPPEndpoint) MTU() uint32 { return e.mtu }
+
+func (e *PPPEndpoint) SetMTU(mtu uint32) {
+	e.mu.Lock()
+	e.mtu = mtu
+	e.mu.Unlock()
 }
 
-// Capabilities implements stack.LinkEndpoint.
 func (e *PPPEndpoint) Capabilities() stack.LinkEndpointCapabilities {
 	return stack.CapabilityNone
-	// No checksum offload — we do everything in software
 }
 
-// MaxHeaderLength implements stack.LinkEndpoint.
-func (e *PPPEndpoint) MaxHeaderLength() uint16 {
-	return 0 // No link-layer header (PPP is handled separately)
+func (e *PPPEndpoint) MaxHeaderLength() uint16 { return 0 }
+
+func (e *PPPEndpoint) LinkAddress() tcpip.LinkAddress { return e.linkAddr }
+
+func (e *PPPEndpoint) SetLinkAddress(addr tcpip.LinkAddress) {
+	e.mu.Lock()
+	e.linkAddr = addr
+	e.mu.Unlock()
 }
 
-// LinkAddress implements stack.LinkEndpoint.
-func (e *PPPEndpoint) LinkAddress() tcpip.LinkAddress {
-	return e.linkAddr
-}
-
-// WritePackets implements stack.LinkEndpoint.
 func (e *PPPEndpoint) WritePackets(pkts stack.PacketBufferList) (int, tcpip.Error) {
 	n := 0
-	for pkt := pkts.Front(); pkt != nil; pkt = pkt.Next() {
-		// Extract raw IP packet from the packet buffer
-		// The packet buffer contains the full IP packet
-		ipBytes := stack.PayloadSince(pkt.NetworkHeader())
-		if len(ipBytes) == 0 {
+	for _, pkt := range pkts.AsSlice() {
+		view := stack.PayloadSince(pkt.NetworkHeader())
+		if view == nil {
 			continue
 		}
-
+		ipBytes := view.AsSlice()
+		if len(ipBytes) == 0 {
+			view.Release()
+			continue
+		}
 		if e.sendFunc != nil {
 			e.sendFunc(ipBytes)
 		}
+		view.Release()
 		n++
 	}
 	return n, nil
 }
 
-// Attach implements stack.LinkEndpoint.
 func (e *PPPEndpoint) Attach(dispatcher stack.NetworkDispatcher) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.dispatcher = dispatcher
 }
 
-// IsAttached implements stack.LinkEndpoint.
 func (e *PPPEndpoint) IsAttached() bool {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
 	return e.dispatcher != nil
 }
 
-// Wait implements stack.LinkEndpoint.
 func (e *PPPEndpoint) Wait() {}
 
-// ARPHardwareType implements stack.LinkEndpoint.
 func (e *PPPEndpoint) ARPHardwareType() header.ARPHardwareType {
 	return header.ARPHardwareNone
 }
 
-// AddHeader implements stack.LinkEndpoint.
-func (e *PPPEndpoint) AddHeader(tcpip.LinkAddress, tcpip.LinkAddress, tcpip.NetworkProtocolNumber, *stack.PacketBuffer) {
-	// No link-layer header needed for PPP
-}
+func (e *PPPEndpoint) AddHeader(*stack.PacketBuffer) {}
 
-// ParseHeader implements stack.LinkEndpoint.
-func (e *PPPEndpoint) ParseHeader(*stack.PacketBuffer) bool {
-	return true
-}
+func (e *PPPEndpoint) ParseHeader(*stack.PacketBuffer) bool { return true }
 
-// Close closes the endpoint.
 func (e *PPPEndpoint) Close() {
+	if e.onClose != nil {
+		e.onClose()
+	}
 	close(e.inboundCh)
 }
 
-// Ensure PPPEndpoint implements stack.LinkEndpoint at compile time.
-var _ stack.LinkEndpoint = (*PPPEndpoint)(nil)
-
-// Ensure PPPEndpoint implements stack.InjectableLinkEndpoint at compile time.
-var _ stack.InjectableLinkEndpoint = (*PPPEndpoint)(nil)
-
-// DeliverNetworkPacket implements stack.InjectableLinkEndpoint.
-func (e *PPPEndpoint) DeliverNetworkPacket(protocol tcpip.NetworkProtocolNumber, pkt *stack.PacketBuffer) {
-	e.mu.RLock()
-	d := e.dispatcher
-	e.mu.RUnlock()
-
-	if d != nil {
-		d.DeliverNetworkPacket(protocol, pkt)
-	}
+func (e *PPPEndpoint) SetOnCloseAction(f func()) {
+	e.mu.Lock()
+	e.onClose = f
+	e.mu.Unlock()
 }
 
-// _ is a compile-time check that channel.Endpoint satisfies the interface.
-// (We use channel as reference but implement our own)
-var _ *channel.Endpoint //nolint:unused
+var _ stack.LinkEndpoint = (*PPPEndpoint)(nil)

@@ -42,10 +42,11 @@ func NewStack(cfg StackConfig) (*VPNStack, error) {
 		cfg.MTU = 1400
 	}
 
-	ipAddr := tcpip.Address(cfg.InnerIP.To4())
-	if len(ipAddr) != 4 {
+	ip4 := cfg.InnerIP.To4()
+	if ip4 == nil {
 		return nil, fmt.Errorf("invalid IPv4 address: %s", cfg.InnerIP)
 	}
+	ipAddr := tcpip.AddrFrom4Slice(ip4)
 
 	s := stack.New(stack.Options{
 		NetworkProtocols: []stack.NetworkProtocolFactory{
@@ -66,7 +67,14 @@ func NewStack(cfg StackConfig) (*VPNStack, error) {
 	}
 
 	// Add our inner IP address
-	if err := s.AddAddress(nicID, ipv4.ProtocolNumber, ipAddr); err != nil {
+	protoAddr := tcpip.ProtocolAddress{
+		Protocol: ipv4.ProtocolNumber,
+		AddressWithPrefix: tcpip.AddressWithPrefix{
+			Address:   ipAddr,
+			PrefixLen: 32,
+		},
+	}
+	if err := s.AddProtocolAddress(nicID, protoAddr, stack.AddressProperties{}); err != nil {
 		return nil, fmt.Errorf("adding address: %v", err)
 	}
 
@@ -78,8 +86,8 @@ func NewStack(cfg StackConfig) (*VPNStack, error) {
 		},
 	})
 
-	// Enable forwarding and other settings
-	s.SetForwarding(true)
+	// Enable forwarding and spoofing
+	s.SetForwardingDefaultAndAllNICs(ipv4.ProtocolNumber, true)
 	s.SetSpoofing(nicID, true)
 
 	vs := &VPNStack{
@@ -99,7 +107,7 @@ func NewStack(cfg StackConfig) (*VPNStack, error) {
 
 // InjectPacket injects a raw IP packet from the VPN into the netstack.
 func (vs *VPNStack) InjectPacket(ipPacket []byte) {
-	vs.endpoint.InjectInbound(ipPacket)
+	vs.endpoint.InjectIPPacket(ipPacket)
 }
 
 // Close shuts down the netstack.

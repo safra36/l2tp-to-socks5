@@ -35,6 +35,10 @@ type MainModeConfig struct {
 	DHGroup     uint16
 	IKELifetime int
 	Debug       bool
+
+	// Conn is an optional pre-created UDP connection. If nil, Run() creates one.
+	// When provided, Run() will NOT close it — the caller owns its lifecycle.
+	Conn *net.UDPConn
 }
 
 // IKEProposal describes a single IKE proposal.
@@ -59,6 +63,7 @@ type MainModeSession struct {
 	conn       *net.UDPConn
 	serverAddr *net.UDPAddr
 	cfg        MainModeConfig
+	ownsConn   bool // true if we created the conn (and should close it)
 
 	// Cookies
 	initiatorCookie [8]byte
@@ -132,18 +137,27 @@ func (s *MainModeSession) Run() (*Phase1KeyMaterial, error) {
 	}
 	s.serverAddr = serverAddr
 
-	// Port 0 = ephemeral source port; no root privilege needed on any OS.
-	conn, err := net.ListenUDP("udp", &net.UDPAddr{Port: 0})
-	if err != nil {
-		return nil, fmt.Errorf("listening UDP: %w", err)
+	// Use provided conn or create a new one.
+	if s.cfg.Conn != nil {
+		s.conn = s.cfg.Conn
+		s.ownsConn = false
+	} else {
+		// Port 0 = ephemeral source port; no root privilege needed on any OS.
+		conn, err := net.ListenUDP("udp", &net.UDPAddr{Port: 0})
+		if err != nil {
+			return nil, fmt.Errorf("listening UDP: %w", err)
+		}
+		s.conn = conn
+		s.ownsConn = true
 	}
-	s.conn = conn
-	defer conn.Close()
+	if s.ownsConn {
+		defer s.conn.Close()
+	}
 
 	// Derive LocalIP from the connected socket if not supplied.
 	// PSK Main Mode requires ID_IPV4_ADDR identity (RFC 2409 §5.1); FQDN/0.0.0.0 will fail.
 	if s.cfg.LocalIP == nil {
-		if localAddr, ok := conn.LocalAddr().(*net.UDPAddr); ok && localAddr.IP != nil {
+		if localAddr, ok := s.conn.LocalAddr().(*net.UDPAddr); ok && localAddr.IP != nil {
 			s.cfg.LocalIP = localAddr.IP
 		}
 	}
@@ -198,9 +212,39 @@ func (s *MainModeSession) Run() (*Phase1KeyMaterial, error) {
 
 // Close shuts down the IKE session.
 func (s *MainModeSession) Close() {
-	if s.conn != nil {
+	if s.ownsConn && s.conn != nil {
 		s.conn.Close()
 	}
+}
+
+// GetConn returns the UDP connection used by this session.
+func (s *MainModeSession) GetConn() *net.UDPConn {
+	return s.conn
+}
+
+// GetServerAddr returns the resolved server address.
+func (s *MainModeSession) GetServerAddr() *net.UDPAddr {
+	return s.serverAddr
+}
+
+// GetCookies returns the initiator and responder cookies.
+func (s *MainModeSession) GetCookies() ([8]byte, [8]byte) {
+	return s.initiatorCookie, s.responderCookie
+}
+
+// GetEncAlg returns the negotiated encryption algorithm.
+func (s *MainModeSession) GetEncAlg() uint16 {
+	return s.encAlg
+}
+
+// GetHashAlg returns the negotiated hash algorithm.
+func (s *MainModeSession) GetHashAlg() uint16 {
+	return s.hashAlg
+}
+
+// GetKeys returns the derived Phase 1 key material.
+func (s *MainModeSession) GetKeys() *Phase1KeyMaterial {
+	return s.keys
 }
 
 // IsNATDetected returns true if NAT was detected during Phase 1.

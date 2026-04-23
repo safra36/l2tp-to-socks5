@@ -226,3 +226,21 @@ const (
 	PAPCodeAuthenticateAck    = 2
 	PAPCodeAuthenticateNak    = 3
 )
+
+// EncodeIPFrame wraps an IP packet in a PPP frame with protocol 0x0021 (IP).
+func EncodeIPFrame(ipPacket []byte) []byte {
+	return EncodeFrame(ProtoIP, ipPacket)
+}
+
+// ExtractIPPacket extracts an IP packet from a PPP frame.
+// Returns an error if the frame does not contain an IP packet.
+func ExtractIPPacket(frame []byte) ([]byte, error) {
+	proto, data, err := DecodeFrame(frame)
+	if err != nil {
+		return nil, err
+	}
+	if proto != ProtoIP {
+		return nil, fmt.Errorf("expected IP protocol 0x0021, got 0x%04x", proto)
+	}
+	return data, nil
+}

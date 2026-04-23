@@ -352,3 +352,8 @@ func (e *ESPChannel) StartNATTKeepalive(interval time.Duration, stop <-chan stru
 		}
 	}()
 }
+
+// Close closes the ESP channel (no-op for now, conn lifecycle is managed separately).
+func (e *ESPChannel) Close() {
+	// The underlying UDP conn is shared and managed by the manager
+}
