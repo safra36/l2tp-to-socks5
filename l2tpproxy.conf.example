@@ -1,0 +1,67 @@
+# l2tpproxy.conf
+# Config for l2tpproxy — L2TP/IPsec PSK → SOCKS5/HTTP Proxy
+
+[VPN]
+# VPN server address (IP or hostname)
+Server = vpn.example.com
+
+# Pre-Shared Key for IPsec IKEv1 Phase 1
+PSK = my_very_secret_psk
+
+# L2TP credentials
+Username = myuser
+Password = mypassword
+
+# PPP auth method: chap (default) or pap
+AuthMethod = chap
+
+# IKE proposals in preference order: enc-hash-dhgroup
+# enc: aes128, aes256, 3des
+# hash: sha1, md5
+# dhgroup: 2 (1024-bit), 5 (1536-bit), 14 (2048-bit)
+IKEProposals = aes128-sha1-2, 3des-sha1-2
+
+# ESP proposals in preference order: enc-hash
+ESPProposals = aes128-sha1, 3des-sha1
+
+# IKE SA lifetime in seconds (default: 28800 = 8 hours)
+IKELifetime = 28800
+
+# IPsec SA lifetime in seconds (default: 3600 = 1 hour)
+IPSecLifetime = 3600
+
+# MTU for inner PPP interface (default: 1400)
+MTU = 1400
+
+# Auto-reconnect on failure (default: true)
+AutoReconnect = true
+
+# Initial reconnect delay in seconds (doubles up to 60s max)
+ReconnectDelay = 5
+
+# Override DNS (optional — by default uses VPN-assigned DNS)
+# DNS = 8.8.8.8, 1.1.1.1
+
+[Socks5]
+# Bind address for SOCKS5 proxy
+BindAddress = 127.0.0.1:1080
+
+# Optional proxy authentication
+# Username = proxyuser
+# Password = proxypass
+
+[HTTP]
+# Bind address for HTTP CONNECT proxy
+BindAddress = 127.0.0.1:8080
+
+# Optional basic auth
+# Username = proxyuser
+# Password = proxypass
+
+[Health]
+# Health/metrics HTTP endpoint (optional)
+BindAddress = 127.0.0.1:9080
+
+# IP to ping through VPN tunnel to verify health
+CheckAlive = 8.8.8.8
+CheckAliveInterval = 5
