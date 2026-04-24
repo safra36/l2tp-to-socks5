@@ -8,6 +8,7 @@ import (
 	"crypto/sha1"
 	"encoding/binary"
 	"fmt"
+	"log"
 	"net"
 	"sync"
 	"time"
@@ -53,22 +54,22 @@ func NewESPChannel(cfg ESPChannelConfig, conn *net.UDPConn, serverAddr *net.UDPA
 		debug:      debug,
 		outSPI:     cfg.OutSPI,
 		inSPI:      cfg.InSPI,
-		outEncKey:  cfg.EncKey,
-		outAuthKey: cfg.AuthKey,
-		inEncKey:   cfg.EncKey,
-		inAuthKey:  cfg.AuthKey,
+		outEncKey:  cfg.OutEncKey,
+		outAuthKey: cfg.OutAuthKey,
+		inEncKey:   cfg.InEncKey,
+		inAuthKey:  cfg.InAuthKey,
 		encAlg:     cfg.EncAlg,
 		authAlg:    cfg.AuthAlg,
 		natT:       natT,
 	}
 
 	var err error
-	ch.outBlock, err = NewCipher(cfg.EncAlg, cfg.EncKey)
+	ch.outBlock, err = NewCipher(cfg.EncAlg, cfg.OutEncKey)
 	if err != nil {
 		return nil, fmt.Errorf("creating outbound cipher: %w", err)
 	}
 
-	ch.inBlock, err = NewCipher(cfg.EncAlg, cfg.EncKey)
+	ch.inBlock, err = NewCipher(cfg.EncAlg, cfg.InEncKey)
 	if err != nil {
 		return nil, fmt.Errorf("creating inbound cipher: %w", err)
 	}
@@ -80,6 +81,14 @@ func NewESPChannel(cfg ESPChannelConfig, conn *net.UDPConn, serverAddr *net.UDPA
 func (e *ESPChannel) Encrypt(plaintext []byte) ([]byte, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+
+	// Transport-mode ESP wraps UDP/1701 + L2TP. Prepend inner UDP header.
+	udpHdr := make([]byte, 8)
+	binary.BigEndian.PutUint16(udpHdr[0:2], 1701) // src port
+	binary.BigEndian.PutUint16(udpHdr[2:4], 1701) // dst port
+	binary.BigEndian.PutUint16(udpHdr[4:6], uint16(8+len(plaintext)))
+	// checksum = 0 (IPv4 UDP checksum is optional; with NAT-T transport mode it's typically zero)
+	plaintext = append(udpHdr, plaintext...)
 
 	e.outSeqNo++
 
@@ -123,7 +132,7 @@ func (e *ESPChannel) Encrypt(plaintext []byte) ([]byte, error) {
 	copy(espPacket[8+bs:], encrypted)
 
 	// Compute HMAC over SPI + SeqNo + IV + ciphertext
-	icv := e.computeICV(espPacket[:8+bs+len(encrypted)])
+	icv := e.computeICV(espPacket[:8+bs+len(encrypted)], e.outAuthKey)
 	espPacket = append(espPacket, icv...)
 
 	if e.debug {
@@ -163,7 +172,7 @@ func (e *ESPChannel) Decrypt(packet []byte) ([]byte, error) {
 
 	// Verify ICV
 	dataForICV := packet[:len(packet)-icvLen]
-	expectedICV := e.computeICV(dataForICV)
+	expectedICV := e.computeICV(dataForICV, e.inAuthKey)
 	actualICV := packet[len(packet)-icvLen:]
 
 	if !hmac.Equal(expectedICV, actualICV) {
@@ -205,7 +214,12 @@ func (e *ESPChannel) Decrypt(packet []byte) ([]byte, error) {
 
 	e.inReplay.update(seqNo)
 
-	return decrypted[:len(decrypted)-padLen-2], nil
+	payload := decrypted[:len(decrypted)-padLen-2]
+	// Strip inner UDP/1701 header (transport mode).
+	if len(payload) >= 8 {
+		payload = payload[8:]
+	}
+	return payload, nil
 }
 
 // Send sends an L2TP UDP packet through the ESP tunnel.
@@ -215,11 +229,7 @@ func (e *ESPChannel) Send(l2tpPacket []byte) error {
 		return fmt.Errorf("ESP encrypt: %w", err)
 	}
 
-	// Wrap with NAT-T non-ESP marker if needed
-	if e.natT {
-		espPacket = WrapNATT(espPacket)
-	}
-
+	// RFC 3948: UDP-encapsulated ESP has NO non-ESP marker (marker is only for IKE on :4500).
 	_, err = e.conn.WriteToUDP(espPacket, e.serverAddr)
 	if err != nil {
 		return fmt.Errorf("sending ESP packet: %w", err)
@@ -245,11 +255,9 @@ func (e *ESPChannel) Receive() ([]byte, error) {
 			continue
 		}
 
-		// Strip NAT-T non-ESP marker if present
-		if e.natT {
-			if inner, ok := UnwrapNATT(data); ok {
-				data = inner
-			}
+		// On NAT-T port, zero-prefixed packets are IKE (informational/DPD), not ESP — skip.
+		if e.natT && len(data) >= 4 && data[0] == 0 && data[1] == 0 && data[2] == 0 && data[3] == 0 {
+			continue
 		}
 
 		// Check if this is an ESP packet (non-zero SPI)
@@ -257,12 +265,18 @@ func (e *ESPChannel) Receive() ([]byte, error) {
 			continue
 		}
 
+		if e.debug {
+			log.Printf("[ESP] RX %d bytes SPI=%x", len(data), data[:4])
+		}
 		plaintext, err := e.Decrypt(data)
 		if err != nil {
 			if e.debug {
-				// log.Printf("[ESP] decrypt error: %v", err)
+				log.Printf("[ESP] decrypt error: %v", err)
 			}
 			continue
+		}
+		if e.debug {
+			log.Printf("[ESP] decrypted %d bytes:\n%s", len(plaintext), hexDump(plaintext))
 		}
 
 		return plaintext, nil
@@ -270,18 +284,14 @@ func (e *ESPChannel) Receive() ([]byte, error) {
 }
 
 // computeICV computes the ESP Integrity Check Value.
-func (e *ESPChannel) computeICV(data []byte) []byte {
+func (e *ESPChannel) computeICV(data []byte, key []byte) []byte {
 	switch e.authAlg {
 	case HashAlgMD5:
-		h := hmac.New(md5.New, e.outAuthKey)
+		h := hmac.New(md5.New, key)
 		h.Write(data)
-		return h.Sum(nil)[:12] // HMAC-MD5-96: truncate to 96 bits
-	case HashAlgSHA1:
-		h := hmac.New(sha1.New, e.outAuthKey)
-		h.Write(data)
-		return h.Sum(nil)[:12] // HMAC-SHA1-96: truncate to 96 bits
+		return h.Sum(nil)[:12]
 	default:
-		h := hmac.New(sha1.New, e.outAuthKey)
+		h := hmac.New(sha1.New, key)
 		h.Write(data)
 		return h.Sum(nil)[:12]
 	}

@@ -119,7 +119,14 @@ func (m *Manager) connect() error {
 		return fmt.Errorf("resolving VPN server: %w", err)
 	}
 
-	conn, err := net.ListenUDP("udp", &net.UDPAddr{Port: 0})
+	// Detect real outbound local IP before binding (needed for NAT-D + ID).
+	var localIP net.IP
+	if dc, derr := net.Dial("udp4", serverAddr.String()); derr == nil {
+		localIP = dc.LocalAddr().(*net.UDPAddr).IP
+		dc.Close()
+	}
+
+	conn, err := net.ListenUDP("udp4", &net.UDPAddr{Port: m.cfg.VPN.SourcePort})
 	if err != nil {
 		return fmt.Errorf("listening UDP: %w", err)
 	}
@@ -127,8 +134,7 @@ func (m *Manager) connect() error {
 	m.conn = conn
 	m.mu.Unlock()
 
-	// Get our local IP for NAT-D hash
-	localAddr := conn.LocalAddr().(*net.UDPAddr)
+	localAddr := &net.UDPAddr{IP: localIP, Port: m.cfg.VPN.SourcePort}
 
 	if m.debug {
 		log.Printf("[manager] local IP: %s", localAddr.IP)
@@ -155,6 +161,13 @@ func (m *Manager) connect() error {
 		conn.Close()
 		return fmt.Errorf("IKE Phase 1: %w", err)
 	}
+
+	// If main mode floated to :4500, pick up the new conn/addr.
+	conn = mm.GetConn()
+	serverAddr = mm.GetServerAddr()
+	m.mu.Lock()
+	m.conn = conn
+	m.mu.Unlock()
 
 	iCookie, rCookie := mm.GetCookies()
 	m.mu.Lock()
@@ -199,6 +212,7 @@ func (m *Manager) connect() error {
 		IV:              m.iv,
 		LocalIP:         localAddr.IP,
 		RemoteIP:        serverAddr.IP,
+		NATT:            m.natDetected,
 	}
 
 	qm, err := ikePkg.NewQuickModeSession(qmCfg)

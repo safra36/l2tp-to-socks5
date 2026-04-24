@@ -23,8 +23,8 @@ const (
 	PayloadTypeNotify  PayloadType = 11
 	PayloadTypeDelete  PayloadType = 12
 	PayloadTypeVendor  PayloadType = 13
-	PayloadTypeNATD    PayloadType = 15
-	PayloadTypeNATOA   PayloadType = 16
+	PayloadTypeNATD    PayloadType = 20 // RFC 3947
+	PayloadTypeNATOA   PayloadType = 21 // RFC 3947
 )
 
 // ProtocolID identifies the protocol for SA proposals.
@@ -54,7 +54,7 @@ func marshalPayloadHeader(nextPayload uint8, critical bool, length uint16) []byt
 	buf := make([]byte, 4)
 	buf[0] = nextPayload
 	if critical {
-		buf[1] = 0x80
+		buf[1] = 0
 	}
 	binary.BigEndian.PutUint16(buf[2:4], length)
 	return buf
@@ -100,7 +100,7 @@ func (p *SAPayload) Marshal() ([]byte, error) {
 	var proposalBytes []byte
 	for i := len(p.Proposals) - 1; i >= 0; i-- {
 		proposal := p.Proposals[i]
-		raw, err := marshalProposal(proposal, i == 0)
+		raw, err := marshalProposal(proposal, i == len(p.Proposals)-1)
 		if err != nil {
 			return nil, err
 		}
@@ -117,7 +117,7 @@ func (p *SAPayload) Marshal() ([]byte, error) {
 	if len(p.Proposals) > 0 {
 		buf[1] = 0 // critical
 	} else {
-		buf[1] = 0x80
+		buf[1] = 0
 	}
 	binary.BigEndian.PutUint16(buf[2:4], uint16(totalLen))
 	binary.BigEndian.PutUint32(buf[4:8], p.DOI)
@@ -132,7 +132,7 @@ func marshalProposal(p ProposalPayload, last bool) ([]byte, error) {
 	var transformBytes []byte
 	for i := len(p.Transforms) - 1; i >= 0; i-- {
 		t := p.Transforms[i]
-		raw := marshalTransform(t, i == 0)
+		raw := marshalTransform(t, i == len(p.Transforms)-1)
 		transformBytes = append(raw, transformBytes...)
 	}
 
@@ -168,7 +168,7 @@ func marshalTransform(t TransformPayload, last bool) []byte {
 			// Actually: format bit (1) + attribute type (15) + value (16)
 			// Total: 4 bytes
 			b := make([]byte, 4)
-			binary.BigEndian.PutUint16(b[0:2], attr.Type&0x7FFF)
+			binary.BigEndian.PutUint16(b[0:2], attr.Type|0x8000)
 			binary.BigEndian.PutUint16(b[2:4], attr.Value)
 			attrBytes = append(attrBytes, b...)
 		} else {
@@ -208,7 +208,7 @@ func (p *KEPayload) Marshal() ([]byte, error) {
 	totalLen := 4 + len(p.Data)
 	buf := make([]byte, totalLen)
 	buf[0] = 0 // next payload, set by packet marshaler
-	buf[1] = 0x80
+	buf[1] = 0
 	binary.BigEndian.PutUint16(buf[2:4], uint16(totalLen))
 	copy(buf[4:], p.Data)
 	return buf, nil
@@ -227,7 +227,7 @@ func (p *NoncePayload) Marshal() ([]byte, error) {
 	totalLen := 4 + len(p.Data)
 	buf := make([]byte, totalLen)
 	buf[0] = 0
-	buf[1] = 0x80
+	buf[1] = 0
 	binary.BigEndian.PutUint16(buf[2:4], uint16(totalLen))
 	copy(buf[4:], p.Data)
 	return buf, nil
@@ -265,7 +265,7 @@ func (p *IDPayload) Marshal() ([]byte, error) {
 
 	buf := make([]byte, totalLen)
 	buf[0] = 0
-	buf[1] = 0x80
+	buf[1] = 0
 	binary.BigEndian.PutUint16(buf[2:4], uint16(totalLen))
 	buf[4] = uint8(p.IDType)
 	buf[5] = p.Proto
@@ -287,7 +287,7 @@ func (p *HashPayload) Marshal() ([]byte, error) {
 	totalLen := 4 + len(p.Data)
 	buf := make([]byte, totalLen)
 	buf[0] = 0
-	buf[1] = 0x80
+	buf[1] = 0
 	binary.BigEndian.PutUint16(buf[2:4], uint16(totalLen))
 	copy(buf[4:], p.Data)
 	return buf, nil
@@ -325,7 +325,7 @@ func (p *NATDPayload) Marshal() ([]byte, error) {
 	totalLen := 4 + len(p.Hash)
 	buf := make([]byte, totalLen)
 	buf[0] = 0
-	buf[1] = 0x80
+	buf[1] = 0
 	binary.BigEndian.PutUint16(buf[2:4], uint16(totalLen))
 	copy(buf[4:], p.Hash)
 	return buf, nil
@@ -347,7 +347,7 @@ func (p *NATOAPayload) Marshal() ([]byte, error) {
 
 	buf := make([]byte, totalLen)
 	buf[0] = 0
-	buf[1] = 0x80
+	buf[1] = 0
 	binary.BigEndian.PutUint16(buf[2:4], uint16(totalLen))
 	buf[4] = uint8(p.IDType)
 	// reserved byte 5
@@ -598,7 +598,7 @@ func (p *NotifyPayload) Marshal() ([]byte, error) {
 	totalLen := 4 + bodyLen
 	buf := make([]byte, totalLen)
 	buf[0] = 0
-	buf[1] = 0x80
+	buf[1] = 0
 	binary.BigEndian.PutUint16(buf[2:4], uint16(totalLen))
 	binary.BigEndian.PutUint32(buf[4:8], p.DOI)
 	buf[8] = uint8(p.ProtocolID)
@@ -692,6 +692,35 @@ const (
 const (
 	LifeTypeSeconds uint16 = 1
 	LifeTypeKB      uint16 = 2
+)
+
+// IPSec DOI Phase 2 SA attribute type IDs (RFC 2407 §4.5)
+const (
+	IPSecAttrLifeType    uint16 = 1
+	IPSecAttrLifeDuration uint16 = 2
+	IPSecAttrGroupDesc   uint16 = 3
+	IPSecAttrEncapMode   uint16 = 4
+	IPSecAttrAuthAlg     uint16 = 5
+	IPSecAttrKeyLength   uint16 = 6
+)
+
+// IPSec ESP Transform IDs (RFC 2407 §4.4.4)
+const (
+	ESPTransformNULL uint8 = 11
+	ESPTransform3DES uint8 = 3
+	ESPTransformAES  uint8 = 12
+)
+
+// IPSec ESP Auth Algorithm values (RFC 2407 §4.5 attribute 5)
+const (
+	IPSecAuthHMACMD5  uint16 = 1
+	IPSecAuthHMACSHA1 uint16 = 2
+)
+
+// IPSec Encapsulation Mode values
+const (
+	EncapModeTunnel    uint16 = 1
+	EncapModeTransport uint16 = 2
 )
 
 // SA attribute type constants for TV format

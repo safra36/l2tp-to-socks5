@@ -93,6 +93,7 @@ type MainModeSession struct {
 
 	// NAT-T
 	natDetected bool
+	floated     bool // true once we switched to UDP/4500 + non-ESP marker
 	natDHashesI [][]byte // our NAT-D hashes
 	natDHashesR [][]byte // peer NAT-D hashes
 
@@ -185,6 +186,13 @@ func (s *MainModeSession) Run() (*Phase1KeyMaterial, error) {
 	// MM#4: Receive KE + Nonce
 	if err := s.recvMM4(); err != nil {
 		return nil, fmt.Errorf("receiving MM#4: %w", err)
+	}
+
+	// RFC 3947: if NAT detected, float to UDP/4500 with non-ESP marker for all subsequent IKE.
+	if s.natDetected {
+		if err := s.floatToNATT(); err != nil {
+			return nil, fmt.Errorf("floating to NAT-T: %w", err)
+		}
 	}
 
 	// Derive Phase 1 keys
@@ -305,8 +313,13 @@ func (s *MainModeSession) sendMM1() error {
 		return err
 	}
 
-	// Save SA body for hash computation (everything after ISAKMP header)
-	s.saBody = data[ISAKMPHeaderSize:]
+	// SAi_b per RFC 2409 §5: SA payload body only (DOI+Situation+proposals), without
+	// the 4-byte generic payload header and excluding subsequent Vendor IDs.
+	saRaw, err := saPayload.Marshal()
+	if err != nil {
+		return err
+	}
+	s.saBody = saRaw[4:]
 
 	if err := s.sendWithRetransmit(data); err != nil {
 		return err
@@ -403,15 +416,15 @@ func (s *MainModeSession) sendMM3() error {
 	payloads = append(payloads, kePayload, noncePayload)
 
 	if s.cfg.LocalIP != nil {
-		// Compute NAT-D hashes for our side
 		localAddr := &net.UDPAddr{IP: s.cfg.LocalIP, Port: s.cfg.Port}
 		remoteAddr := &net.UDPAddr{IP: s.serverAddr.IP, Port: s.serverAddr.Port}
 
-		hashLocal := NATDHash(HashAlgSHA1, s.initiatorCookie, s.responderCookie, localAddr)
-		hashRemote := NATDHash(HashAlgSHA1, s.initiatorCookie, s.responderCookie, remoteAddr)
+		hashLocal := NATDHash(s.hashAlg, s.initiatorCookie, s.responderCookie, localAddr)
+		hashRemote := NATDHash(s.hashAlg, s.initiatorCookie, s.responderCookie, remoteAddr)
 
-		s.natDHashesI = [][]byte{hashLocal, hashRemote}
-		payloads = append(payloads, &NATDPayload{Hash: hashLocal}, &NATDPayload{Hash: hashRemote})
+		// RFC 3947 §3.2: destination (remote) first, then source (local).
+		s.natDHashesI = [][]byte{hashRemote, hashLocal}
+		payloads = append(payloads, &NATDPayload{Hash: hashRemote}, &NATDPayload{Hash: hashLocal})
 	}
 
 	pkt := &ISAKMPPacket{
@@ -547,7 +560,7 @@ func (s *MainModeSession) sendMM5() error {
 	if err != nil {
 		return err
 	}
-	s.idIBody = idRaw
+	s.idIBody = idRaw[4:]
 
 	// Compute HASH_I
 	hashI := DeriveHashI(
@@ -631,6 +644,9 @@ func (s *MainModeSession) recvMM6() error {
 		return fmt.Errorf("decrypting MM#6: %w", err)
 	}
 
+	// Update IV to last block of MM#6 ciphertext (used as base for Quick Mode IV derivation)
+	s.keys.IV = s.nextIV(encrypted)
+
 	// Parse decrypted payloads
 	var idPayload *IDPayload
 	var hashPayload *HashPayload
@@ -670,6 +686,7 @@ func (s *MainModeSession) recvMM6() error {
 	// Verify HASH_R
 	if idPayload != nil {
 		idRaw, _ := idPayload.Marshal()
+		idRBody := idRaw[4:]
 		expectedHashR := DeriveHashR(
 			s.hashAlg,
 			s.keys.SKEYID,
@@ -678,7 +695,7 @@ func (s *MainModeSession) recvMM6() error {
 			s.initiatorCookie,
 			s.responderCookie,
 			s.saBody,
-			idRaw,
+			idRBody,
 		)
 
 		if !bytesEqual(hashPayload.Data, expectedHashR) {
@@ -732,21 +749,8 @@ func (s *MainModeSession) decryptPayloads(data []byte) ([]byte, error) {
 	cbc := NewCBCDecrypter(block, s.keys.IV)
 	cbc.CryptBlocks(decrypted, data)
 
-	// Remove PKCS7 padding
-	if len(decrypted) == 0 {
-		return nil, fmt.Errorf("empty decrypted data")
-	}
-	padLen := int(decrypted[len(decrypted)-1])
-	if padLen == 0 || padLen > bs || padLen > len(decrypted) {
-		return nil, fmt.Errorf("invalid padding: %d", padLen)
-	}
-	for i := len(decrypted) - padLen; i < len(decrypted); i++ {
-		if decrypted[i] != byte(padLen) {
-			return nil, fmt.Errorf("invalid PKCS7 padding at byte %d", i)
-		}
-	}
-
-	return decrypted[:len(decrypted)-padLen], nil
+	// IKEv1 padding is implementation-defined; payload parser walks by length fields.
+	return decrypted, nil
 }
 
 func (s *MainModeSession) nextIV(encryptedData []byte) []byte {
@@ -762,21 +766,56 @@ func (s *MainModeSession) nextIV(encryptedData []byte) []byte {
 
 // --- Network helpers ---
 
-func (s *MainModeSession) sendWithRetransmit(data []byte) error {
-	interval := s.retransmitInterval
-	for attempt := 0; attempt <= s.maxRetries; attempt++ {
-		_, err := s.conn.WriteToUDP(data, s.serverAddr)
-		if err != nil {
-			return fmt.Errorf("sending UDP: %w", err)
-		}
-
-		if attempt < s.maxRetries {
-			// Set read deadline for retransmit
-			s.conn.SetReadDeadline(time.Now().Add(interval))
-		}
-		return nil
+func (s *MainModeSession) floatToNATT() error {
+	oldConn := s.conn
+	srcPort := 4500
+	if la, ok := oldConn.LocalAddr().(*net.UDPAddr); ok && la.Port == 500 {
+		srcPort = 4500
 	}
-	return fmt.Errorf("max retransmits exceeded")
+	newConn, err := net.ListenUDP("udp4", &net.UDPAddr{Port: srcPort})
+	if err != nil {
+		return fmt.Errorf("binding :4500: %w", err)
+	}
+	oldConn.Close()
+	s.conn = newConn
+	s.ownsConn = false
+	s.serverAddr = &net.UDPAddr{IP: s.serverAddr.IP, Port: 4500}
+	s.floated = true
+	if s.cfg.Debug {
+		log.Printf("[IKE] floated to NAT-T: %s -> %s", newConn.LocalAddr(), s.serverAddr)
+	}
+	return nil
+}
+
+func (s *MainModeSession) sendWithRetransmit(data []byte) error {
+	if s.floated {
+		data = WrapNATT(data)
+	}
+	_, err := s.conn.WriteToUDP(data, s.serverAddr)
+	if err != nil {
+		return fmt.Errorf("sending UDP: %w", err)
+	}
+	if s.cfg.Debug {
+		log.Printf("[IKE] TX %d bytes to %s:\n%s", len(data), s.serverAddr, hexDump(data))
+	}
+	s.conn.SetReadDeadline(time.Now().Add(s.retransmitInterval))
+	return nil
+}
+
+func hexDump(data []byte) string {
+	var b []byte
+	for i := 0; i < len(data); i += 16 {
+		end := i + 16
+		if end > len(data) {
+			end = len(data)
+		}
+		b = append(b, fmt.Sprintf("  %04x  ", i)...)
+		for j := i; j < end; j++ {
+			b = append(b, fmt.Sprintf("%02x ", data[j])...)
+		}
+		b = append(b, '\n')
+	}
+	return string(b)
 }
 
 func (s *MainModeSession) recvISAKMP() (*ISAKMPPacket, error) {
@@ -800,12 +839,15 @@ func (s *MainModeSession) recvRaw() ([]byte, error) {
 	buf := make([]byte, 4096)
 
 	for {
-		n, _, err := s.conn.ReadFromUDP(buf)
+		n, from, err := s.conn.ReadFromUDP(buf)
 		if err != nil {
 			return nil, fmt.Errorf("reading UDP: %w", err)
 		}
 
 		data := buf[:n]
+		if s.cfg.Debug {
+			log.Printf("[IKE] RX %d bytes from %s:\n%s", n, from, hexDump(data))
+		}
 
 		// Handle NAT-T: strip non-ESP marker if present
 		if inner, ok := UnwrapNATT(data); ok {

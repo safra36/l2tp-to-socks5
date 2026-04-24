@@ -10,6 +10,7 @@ import (
 
 type VPNConfig struct {
 	Server        string
+	SourcePort    int
 	PSK           string
 	Username      string
 	Password      string
@@ -58,6 +59,7 @@ func Load(path string) (*Config, error) {
 
 	cfg := &Config{
 		VPN: VPNConfig{
+			SourcePort:     500,
 			AuthMethod:     "chap",
 			IKEProposals:   "aes128-sha1-2, 3des-sha1-2",
 			ESPProposals:   "aes128-sha1, 3des-sha1",
@@ -75,6 +77,9 @@ func Load(path string) (*Config, error) {
 
 	vpnSec := f.Section("VPN")
 	cfg.VPN.Server = vpnSec.Key("Server").String()
+	if v, err := vpnSec.Key("SourcePort").Int(); err == nil {
+		cfg.VPN.SourcePort = v
+	}
 	cfg.VPN.PSK = vpnSec.Key("PSK").String()
 	cfg.VPN.Username = vpnSec.Key("Username").String()
 	cfg.VPN.Password = vpnSec.Key("Password").String()

@@ -1,6 +1,7 @@
 package ike
 
 import (
+	"crypto/md5"
 	"crypto/sha1"
 	"encoding/binary"
 	"fmt"
@@ -46,8 +47,14 @@ func NATDHash(hashAlg uint16, cookieI, cookieR [8]byte, addr *net.UDPAddr) []byt
 	binary.BigEndian.PutUint16(portBytes, uint16(addr.Port))
 	buf = append(buf, portBytes...)
 
-	h := sha1.Sum(buf)
-	return h[:]
+	switch hashAlg {
+	case HashAlgMD5:
+		h := md5.Sum(buf)
+		return h[:]
+	default:
+		h := sha1.Sum(buf)
+		return h[:]
+	}
 }
 
 // CheckNAT compares NAT-D hashes from both sides to detect NAT.

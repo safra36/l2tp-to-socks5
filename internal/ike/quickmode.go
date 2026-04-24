@@ -26,6 +26,8 @@ type QuickModeSession struct {
 	hashAlg         uint16
 	encKey          []byte
 	iv              []byte
+	phase1IV        []byte
+	natt            bool
 
 	// Phase 2 negotiation
 	messageID [4]byte
@@ -45,7 +47,8 @@ type QuickModeSession struct {
 	remoteIP net.IP
 
 	// Derived keys
-	keys *Phase2KeyMaterial
+	keys   *Phase2KeyMaterial // KEYMAT for our inbound SA (keyed by outSPI, which we proposed)
+	keysOut *Phase2KeyMaterial // KEYMAT for our outbound SA (keyed by inSPI, server's proposed)
 }
 
 // ESPProposal describes an ESP proposal.
@@ -85,6 +88,7 @@ type QuickModeConfig struct {
 
 	Proposals     []ESPProposal
 	IPSecLifetime int
+	NATT          bool // wrap with non-ESP marker on send; unwrap on recv
 }
 
 // NewQuickModeSession creates a new Phase 2 session.
@@ -128,6 +132,8 @@ func NewQuickModeSession(cfg QuickModeConfig) (*QuickModeSession, error) {
 		hashAlg:         cfg.HashAlg,
 		encKey:          cfg.EncKey,
 		iv:              qmIV,
+		phase1IV:        cfg.IV,
+		natt:            cfg.NATT,
 		messageID:       msgID,
 		outSPI:          outSPI,
 		nonceI:          nonce,
@@ -164,19 +170,47 @@ func (s *QuickModeSession) Run() (*ESPChannelConfig, error) {
 		log.Printf("[IKE] Phase 2 established: outSPI=0x%08x inSPI=0x%08x", s.outSPI, s.inSPI)
 	}
 
+	// SPI direction: we PROPOSED outSPI in QM1 → this is our inbound SPI (server writes it).
+	// Server's inSPI is server's inbound → we write it in outgoing packets.
 	return &ESPChannelConfig{
-		OutSPI:   s.outSPI,
-		InSPI:    s.inSPI,
-		EncAlg:   s.espEncAlg,
-		AuthAlg:  s.espAuthAlg,
-		EncKey:   s.keys.EncKey,
-		AuthKey:  s.keys.AuthKey,
+		OutSPI:     s.inSPI,  // write server's inbound SPI in outgoing packets
+		InSPI:      s.outSPI, // expect our proposed SPI on incoming packets
+		EncAlg:     s.espEncAlg,
+		AuthAlg:    s.espAuthAlg,
+		OutEncKey:  s.keysOut.EncKey,
+		OutAuthKey: s.keysOut.AuthKey,
+		InEncKey:   s.keys.EncKey,
+		InAuthKey:  s.keys.AuthKey,
 	}, nil
 }
 
 // sendQM1 sends Quick Mode message 1.
 func (s *QuickModeSession) sendQM1() error {
 	// Build SA payload for ESP
+	var espXformID uint8
+	var keyLen uint16
+	switch s.espEncAlg {
+	case EncAlgAES_CBC:
+		espXformID = ESPTransformAES
+		keyLen = 128
+	case EncAlg3DES_CBC:
+		espXformID = ESPTransform3DES
+	default:
+		espXformID = ESPTransform3DES
+	}
+	espAuth := IPSecAuthHMACSHA1
+	if s.espAuthAlg == HashAlgMD5 {
+		espAuth = IPSecAuthHMACMD5
+	}
+	attrs := []SAAttribute{
+		{Type: IPSecAttrLifeType, Value: LifeTypeSeconds, IsTV: true},
+		{Type: IPSecAttrLifeDuration, Value: 3600, IsTV: true},
+		{Type: IPSecAttrEncapMode, Value: EncapModeTransport, IsTV: true},
+		{Type: IPSecAttrAuthAlg, Value: espAuth, IsTV: true},
+	}
+	if keyLen != 0 {
+		attrs = append(attrs, SAAttribute{Type: IPSecAttrKeyLength, Value: keyLen, IsTV: true})
+	}
 	saPayload := &SAPayload{
 		DOI:       1,
 		Situation: 1,
@@ -189,13 +223,8 @@ func (s *QuickModeSession) sendQM1() error {
 				Transforms: []TransformPayload{
 					{
 						Number:      1,
-						TransformID: 3, // ESP
-						Attributes: []SAAttribute{
-							{Type: SAAttrEncAlg, Value: s.espEncAlg, IsTV: true},
-							{Type: SAAttrAuthAlg, Value: s.espAuthAlg, IsTV: true},
-							{Type: SAAttrLifeType, Value: LifeTypeSeconds, IsTV: true},
-							{Type: SAAttrLifeDuration, Value: 3600, IsTV: true},
-						},
+						TransformID: espXformID,
+						Attributes:  attrs,
 					},
 				},
 			},
@@ -208,26 +237,68 @@ func (s *QuickModeSession) sendQM1() error {
 	// Transport mode requires ID payloads (RFC 2409 §5.5).
 	// L2TP/IPsec always uses transport mode: IDs are the endpoint IP addresses.
 	// Proto=17 (UDP), Port=1701 (L2TP) identifies the protected traffic selector.
+	// RFC 3193: L2TP/IPsec transport-mode selectors use UDP/1701 with endpoint IPs.
 	var idI, idR *IDPayload
 	if s.localIP != nil && s.remoteIP != nil {
 		idI = &IDPayload{IDType: IDTypeIPv4Addr, Proto: 17, Port: 1701, IDData: s.localIP.To4()}
 		idR = &IDPayload{IDType: IDTypeIPv4Addr, Proto: 17, Port: 1701, IDData: s.remoteIP.To4()}
 	}
 
-	// Compute HASH(1)
-	saBody, _ := saPayload.Marshal()
-	nonceBody, _ := noncePayload.Marshal()
-	var idIBody, idRBody []byte
+	// NAT-OA payloads (RFC 3947 §5.2): required for transport-mode + NAT.
+	var natOAI, natOAR *NATOAPayload
+	if s.natt && s.localIP != nil && s.remoteIP != nil {
+		natOAI = &NATOAPayload{IDType: IDTypeIPv4Addr, Data: s.localIP.To4()}
+		natOAR = &NATOAPayload{IDType: IDTypeIPv4Addr, Data: s.remoteIP.To4()}
+	}
+
+	// Compute HASH(1) — server uses full payloads (with generic headers, NextPayload set).
+	saRaw, _ := saPayload.Marshal()
+	nonceRaw, _ := noncePayload.Marshal()
+	var idIBody, idRBody, oaIBody, oaRBody []byte
 	if idI != nil {
 		idIBody, _ = idI.Marshal()
 		idRBody, _ = idR.Marshal()
 	}
-	hash1 := DeriveHashQM(s.hashAlg, s.skeyidA, s.messageID, saBody, nonceBody, idIBody, idRBody)
+	if natOAI != nil {
+		oaIBody, _ = natOAI.Marshal()
+		oaRBody, _ = natOAR.Marshal()
+	}
+	// Set NextPayload chain as it will appear on wire: SA->Nonce, Nonce->ID|0, IDi->IDr, IDr->NATOA|0, NATOAi->NATOAr, NATOAr->0.
+	saBody := append([]byte{}, saRaw...)
+	nonceBody := append([]byte{}, nonceRaw...)
+	saBody[0] = uint8(PayloadTypeNonce)
+	if idI != nil {
+		nonceBody[0] = uint8(PayloadTypeID)
+		idIBody = append([]byte{}, idIBody...)
+		idIBody[0] = uint8(PayloadTypeID)
+		idRBody = append([]byte{}, idRBody...)
+		if natOAI != nil {
+			idRBody[0] = uint8(PayloadTypeNATOA)
+		}
+	}
+	if natOAI != nil {
+		oaIBody = append([]byte{}, oaIBody...)
+		oaIBody[0] = uint8(PayloadTypeNATOA)
+	}
+	hash1 := DeriveHashQM(s.hashAlg, s.skeyidA, s.messageID, saBody, nonceBody, idIBody, idRBody, oaIBody, oaRBody)
+	if s.debug {
+		log.Printf("[IKE] HASH(1) inputs: msgID=%x skeyidA=%x", s.messageID, s.skeyidA)
+		log.Printf("[IKE]   SA body (%d):\n%s", len(saBody), hexDump(saBody))
+		log.Printf("[IKE]   Nonce body (%d):\n%s", len(nonceBody), hexDump(nonceBody))
+		log.Printf("[IKE]   IDi body (%d):\n%s", len(idIBody), hexDump(idIBody))
+		log.Printf("[IKE]   IDr body (%d):\n%s", len(idRBody), hexDump(idRBody))
+		log.Printf("[IKE]   NAT-OAi body (%d):\n%s", len(oaIBody), hexDump(oaIBody))
+		log.Printf("[IKE]   NAT-OAr body (%d):\n%s", len(oaRBody), hexDump(oaRBody))
+		log.Printf("[IKE]   HASH(1) = %x", hash1)
+	}
 	hashPayload := &HashPayload{Data: hash1}
 
 	payloads := []Payload{hashPayload, saPayload, noncePayload}
 	if idI != nil {
 		payloads = append(payloads, idI, idR)
+	}
+	if natOAI != nil {
+		payloads = append(payloads, natOAI, natOAR)
 	}
 
 	// Build encrypted packet
@@ -238,6 +309,7 @@ func (s *QuickModeSession) sendQM1() error {
 			Version:         ISAKMPVersion,
 			ExchangeType:    ExchangeQuickMode,
 			Flags:           FlagEncryption,
+			MessageID:       s.messageID,
 		},
 		Payloads: payloads,
 	}
@@ -258,12 +330,20 @@ func (s *QuickModeSession) sendQM1() error {
 	result = append(result, encrypted...)
 	binary.BigEndian.PutUint32(result[24:28], uint32(len(result)))
 
-	if _, err := s.conn.WriteToUDP(result, s.serverAddr); err != nil {
+	if s.debug {
+		log.Printf("[IKE] QM#1 TX %d bytes to %s:\n%s", len(result), s.serverAddr, hexDump(result))
+	}
+
+	out := result
+	if s.natt {
+		out = WrapNATT(result)
+	}
+	if _, err := s.conn.WriteToUDP(out, s.serverAddr); err != nil {
 		return fmt.Errorf("sending QM#1: %w", err)
 	}
 
 	// Update IV
-	s.iv = nextIV(s.iv, encrypted, encBlockSize(s.espEncAlg))
+	s.iv = nextIV(s.iv, encrypted, encBlockSize(s.encAlg))
 
 	if s.debug {
 		log.Printf("[IKE] QM#1 sent (%d bytes)", len(result))
@@ -294,6 +374,44 @@ func (s *QuickModeSession) recvQM2() error {
 		return err
 	}
 
+	if s.debug {
+		log.Printf("[IKE] QM#2 RX %d bytes (exchange=%d flags=0x%02x msgID=%x):\n%s",
+			n, hdr.ExchangeType, hdr.Flags, hdr.MessageID, hexDump(data))
+	}
+	if hdr.ExchangeType == 5 && hdr.Flags&FlagEncryption != 0 {
+		// Decrypt informational to see notify content
+		infoIV := deriveQMIV(s.hashAlg, s.phase1IV, hdr.MessageID[:], encBlockSize(s.encAlg))
+		block, _ := NewCipher(s.encAlg, s.encKey)
+		bs := block.BlockSize()
+		enc := data[ISAKMPHeaderSize:]
+		if len(enc)%bs == 0 {
+			dec := make([]byte, len(enc))
+			NewCBCDecrypter(block, infoIV).CryptBlocks(dec, enc)
+			log.Printf("[IKE] Informational decrypted:\n%s", hexDump(dec))
+			// Verify HASH(I) = prf(SKEYID_a, M-ID | N/D_body) to sanity-check SKEYID_a.
+			if len(dec) >= 4 && dec[0] != 0 {
+				hashLen := int(binary.BigEndian.Uint16(dec[2:4]))
+				if hashLen >= 4 && hashLen <= len(dec) {
+					gotHash := dec[4:hashLen]
+					notify := dec[hashLen:]
+					if len(notify) >= 4 {
+						notifyLen := int(binary.BigEndian.Uint16(notify[2:4]))
+						if notifyLen >= 4 && notifyLen <= len(notify) {
+							notifyBody := notify[4:notifyLen]
+							full := notify[:notifyLen]
+							input1 := append(append([]byte{}, hdr.MessageID[:]...), notifyBody...)
+							input2 := append(append([]byte{}, hdr.MessageID[:]...), full...)
+							e1 := PRF(s.hashAlg, s.skeyidA, input1)
+							e2 := PRF(s.hashAlg, s.skeyidA, input2)
+							log.Printf("[IKE] HASH(I) got=%x", gotHash)
+							log.Printf("[IKE] HASH(I) body-only=%x match=%v", e1, bytesEqual(gotHash, e1))
+							log.Printf("[IKE] HASH(I) full=%x match=%v", e2, bytesEqual(gotHash, e2))
+						}
+					}
+				}
+			}
+		}
+	}
 	if hdr.ExchangeType != ExchangeQuickMode {
 		return fmt.Errorf("expected Quick Mode, got %d", hdr.ExchangeType)
 	}
@@ -390,6 +508,7 @@ func (s *QuickModeSession) sendQM3() error {
 			Version:         ISAKMPVersion,
 			ExchangeType:    ExchangeQuickMode,
 			Flags:           FlagEncryption,
+			MessageID:       s.messageID,
 		},
 		Payloads: []Payload{hashPayload},
 	}
@@ -409,7 +528,11 @@ func (s *QuickModeSession) sendQM3() error {
 	result = append(result, encrypted...)
 	binary.BigEndian.PutUint32(result[24:28], uint32(len(result)))
 
-	if _, err := s.conn.WriteToUDP(result, s.serverAddr); err != nil {
+	out := result
+	if s.natt {
+		out = WrapNATT(result)
+	}
+	if _, err := s.conn.WriteToUDP(out, s.serverAddr); err != nil {
 		return fmt.Errorf("sending QM#3: %w", err)
 	}
 
@@ -421,21 +544,21 @@ func (s *QuickModeSession) sendQM3() error {
 
 // deriveKeys derives ESP SA key material.
 func (s *QuickModeSession) deriveKeys() error {
-	keys, err := DerivePhase2Keys(
-		s.hashAlg,
-		s.skeyidD,
-		s.nonceI,
-		s.nonceR,
-		3, // ESP protocol
-		s.outSPI,
-		s.espEncAlg,
-		s.espAuthAlg,
-	)
+	// Inbound KEYMAT (keyed by outSPI — SPI we proposed, server writes it when sending to us).
+	keysIn, err := DerivePhase2Keys(s.hashAlg, s.skeyidD, s.nonceI, s.nonceR,
+		3, s.outSPI, s.espEncAlg, s.espAuthAlg)
+	if err != nil {
+		return err
+	}
+	// Outbound KEYMAT (keyed by inSPI — SPI server proposed, we write it when sending).
+	keysOut, err := DerivePhase2Keys(s.hashAlg, s.skeyidD, s.nonceI, s.nonceR,
+		3, s.inSPI, s.espEncAlg, s.espAuthAlg)
 	if err != nil {
 		return err
 	}
 
-	s.keys = keys
+	s.keys = keysIn
+	s.keysOut = keysOut
 	return nil
 }
 
@@ -515,10 +638,12 @@ func nextIV(currentIV, encryptedData []byte, blockSize int) []byte {
 
 // ESPChannelConfig holds the configuration for an ESP channel.
 type ESPChannelConfig struct {
-	OutSPI  uint32
-	InSPI   uint32
-	EncAlg  uint16
-	AuthAlg uint16
-	EncKey  []byte
-	AuthKey []byte
+	OutSPI     uint32 // SPI to write in outgoing ESP packets (server's inbound)
+	InSPI      uint32 // SPI expected on incoming ESP packets (our inbound)
+	EncAlg     uint16
+	AuthAlg    uint16
+	OutEncKey  []byte
+	OutAuthKey []byte
+	InEncKey   []byte
+	InAuthKey  []byte
 }

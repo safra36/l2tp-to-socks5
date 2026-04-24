@@ -294,14 +294,12 @@ func expandKey(hashAlg uint16, skeyide []byte, needed int) []byte {
 		return skeyide[:needed]
 	}
 
+	// RFC 2409 Appendix B: K1 = prf(K, 0); Kn+1 = prf(K, Kn).
 	var result []byte
-	prev := []byte{0x00}
+	data := []byte{0x00}
 	for len(result) < needed {
-		buf := make([]byte, 0, len(skeyide)+len(prev))
-		buf = append(buf, skeyide...)
-		buf = append(buf, prev...)
-		prev = PRF(hashAlg, skeyide, buf)
-		result = append(result, prev...)
+		data = PRF(hashAlg, skeyide, data)
+		result = append(result, data...)
 	}
 	return result[:needed]
 }
