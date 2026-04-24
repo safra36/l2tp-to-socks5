@@ -71,18 +71,13 @@ func (c *ControlPlane) Run() error {
 	// Start receive loop
 	go c.recvLoop()
 
-	// SCCRQ
-	if err := c.sendSCCRQ(); err != nil {
-		return fmt.Errorf("sending SCCRQ: %w", err)
+	// SCCRQ → SCCRP
+	if err := c.sendAndAwait(c.sccrqAVPs(), MsgTypeSCCRP, 10*time.Second); err != nil {
+		return fmt.Errorf("SCCRQ/SCCRP: %w", err)
 	}
 
-	// Wait for SCCRP
-	if err := c.waitForMessage(MsgTypeSCCRP, 5*time.Second); err != nil {
-		return fmt.Errorf("waiting for SCCRP: %w", err)
-	}
-
-	// SCCCN
-	if err := c.sendSCCCN(); err != nil {
+	// SCCCN (no response expected)
+	if err := c.sendControlMessage(c.scccnAVPs()); err != nil {
 		return fmt.Errorf("sending SCCCN: %w", err)
 	}
 
@@ -91,18 +86,13 @@ func (c *ControlPlane) Run() error {
 		log.Printf("[L2TP] tunnel established: ourTID=%d peerTID=%d", c.ourTunnelID, c.peerTunnelID)
 	}
 
-	// ICRQ
-	if err := c.sendICRQ(); err != nil {
-		return fmt.Errorf("sending ICRQ: %w", err)
+	// ICRQ → ICRP
+	if err := c.sendAndAwait(c.icrqAVPs(), MsgTypeICRP, 10*time.Second); err != nil {
+		return fmt.Errorf("ICRQ/ICRP: %w", err)
 	}
 
-	// Wait for ICRP
-	if err := c.waitForMessage(MsgTypeICRP, 5*time.Second); err != nil {
-		return fmt.Errorf("waiting for ICRP: %w", err)
-	}
-
-	// ICCN
-	if err := c.sendICCN(); err != nil {
+	// ICCN (no response expected)
+	if err := c.sendControlMessage(c.iccnAVPs()); err != nil {
 		return fmt.Errorf("sending ICCN: %w", err)
 	}
 
@@ -141,35 +131,27 @@ func (c *ControlPlane) Shutdown() {
 
 // --- Send helpers ---
 
-func (c *ControlPlane) sendSCCRQ() error {
+func (c *ControlPlane) sccrqAVPs() []*AVP {
 	c.ourTunnelID = generateTunnelID()
 	c.ourSessionID = 0
-
-	avps := []*AVP{
+	return []*AVP{
 		NewMessageTypeAVP(MsgTypeSCCRQ),
-		NewProtocolVersionAVP(0x0100), // version 1.0
+		NewProtocolVersionAVP(0x0100),
 		NewFramingCapAVP(true, true),
 		NewBearerCapAVP(true, true),
 		NewHostNameAVP("l2tpproxy"),
 		NewAssignedTunnelIDAVP(c.ourTunnelID),
 		NewRxWindowSizeAVP(c.rxWindowSize),
 	}
-
-	return c.sendControlMessage(avps)
 }
 
-func (c *ControlPlane) sendSCCCN() error {
-	avps := []*AVP{
-		NewMessageTypeAVP(MsgTypeSCCCN),
-	}
-
-	return c.sendControlMessage(avps)
+func (c *ControlPlane) scccnAVPs() []*AVP {
+	return []*AVP{NewMessageTypeAVP(MsgTypeSCCCN)}
 }
 
-func (c *ControlPlane) sendICRQ() error {
+func (c *ControlPlane) icrqAVPs() []*AVP {
 	c.ourSessionID = generateSessionID()
-
-	avps := []*AVP{
+	return []*AVP{
 		NewMessageTypeAVP(MsgTypeICRQ),
 		NewAssignedSessionIDAVP(c.ourSessionID),
 		NewCallSerialNumberAVP(1),
@@ -178,18 +160,61 @@ func (c *ControlPlane) sendICRQ() error {
 		NewBearerTypeAVP(true, true),
 		NewFramingTypeAVP(true, true),
 	}
-
-	return c.sendControlMessage(avps)
 }
 
-func (c *ControlPlane) sendICCN() error {
-	avps := []*AVP{
+func (c *ControlPlane) iccnAVPs() []*AVP {
+	return []*AVP{
 		NewMessageTypeAVP(MsgTypeICCN),
 		NewConnectSpeedAVP(100000000),
-		NewFramingTypeAVP(true, false), // sync
+		NewFramingTypeAVP(true, false),
+	}
+}
+
+// sendAndAwait sends a control message, retransmits on a backoff timer, and
+// returns as soon as the expected response arrives on controlCh, or errors on timeout.
+func (c *ControlPlane) sendAndAwait(avps []*AVP, expectMsg uint16, timeout time.Duration) error {
+	data, err := c.marshalControl(avps)
+	if err != nil {
+		return err
+	}
+	if err := c.sendFunc(data); err != nil {
+		return err
 	}
 
-	return c.sendControlMessage(avps)
+	stop := make(chan struct{})
+	defer close(stop)
+	go func() {
+		interval := 1 * time.Second
+		for {
+			select {
+			case <-time.After(interval):
+				_ = c.sendFunc(data)
+				interval *= 2
+				if interval > 5*time.Second {
+					interval = 5 * time.Second
+				}
+			case <-stop:
+				return
+			case <-c.done:
+				return
+			}
+		}
+	}()
+
+	deadline := time.NewTimer(timeout)
+	defer deadline.Stop()
+	for {
+		select {
+		case msg := <-c.controlCh:
+			if len(msg) > 0 && msg[0] == byte(expectMsg) {
+				return nil
+			}
+		case <-deadline.C:
+			return fmt.Errorf("timeout waiting for message type %d", expectMsg)
+		case <-c.done:
+			return fmt.Errorf("control plane closed")
+		}
+	}
 }
 
 func (c *ControlPlane) sendZLB() error {
@@ -210,23 +235,30 @@ func (c *ControlPlane) sendZLB() error {
 }
 
 func (c *ControlPlane) sendControlMessage(avps []*AVP) error {
+	data, err := c.marshalControl(avps)
+	if err != nil {
+		return err
+	}
+	return c.sendFunc(data)
+}
+
+func (c *ControlPlane) marshalControl(avps []*AVP) ([]byte, error) {
 	c.mu.Lock()
 	ns := c.ns
 	c.ns++
 	c.mu.Unlock()
 
-	// Marshal AVPs
 	var avpData []byte
 	for _, avp := range avps {
 		raw, err := avp.Marshal()
 		if err != nil {
-			return fmt.Errorf("marshaling AVP: %w", err)
+			return nil, fmt.Errorf("marshaling AVP: %w", err)
 		}
 		avpData = append(avpData, raw...)
 	}
 
 	header := L2TPControlHeader{
-		Length:    uint16(12 + len(avpData)), // 12 = header with L=1, S=1
+		Length:    uint16(12 + len(avpData)),
 		TunnelID:  c.peerTunnelID,
 		SessionID: 0,
 		Ns:        ns,
@@ -235,8 +267,6 @@ func (c *ControlPlane) sendControlMessage(avps []*AVP) error {
 
 	data := header.Marshal()
 	data = append(data, avpData...)
-
-	// Update length
 	binary.BigEndian.PutUint16(data[2:4], header.Length)
 
 	if c.debug {
@@ -246,35 +276,7 @@ func (c *ControlPlane) sendControlMessage(avps []*AVP) error {
 		}
 		log.Printf("[L2TP] sending message type=%d ns=%d nr=%d len=%d", msgType, ns, c.nr, len(data))
 	}
-
-	// Retransmit logic
-	return c.sendWithRetransmit(data)
-}
-
-func (c *ControlPlane) sendWithRetransmit(data []byte) error {
-	interval := 1 * time.Second
-	maxRetries := 5
-
-	for attempt := 0; attempt <= maxRetries; attempt++ {
-		if err := c.sendFunc(data); err != nil {
-			return err
-		}
-
-		if attempt < maxRetries {
-			// Wait for response or timeout
-			select {
-			case <-time.After(interval):
-				interval *= 2
-				if interval > 5*time.Second {
-					interval = 5 * time.Second
-				}
-			case <-c.done:
-				return fmt.Errorf("control plane closed")
-			}
-		}
-	}
-
-	return fmt.Errorf("max retransmits exceeded")
+	return data, nil
 }
 
 // --- Receive loop ---
@@ -454,24 +456,6 @@ func (c *ControlPlane) handleDataMessage(data []byte) {
 	default:
 		if c.debug {
 			log.Printf("[L2TP] PPP frame channel full, dropping")
-		}
-	}
-}
-
-func (c *ControlPlane) waitForMessage(msgType uint16, timeout time.Duration) error {
-	timer := time.NewTimer(timeout)
-	defer timer.Stop()
-
-	for {
-		select {
-		case msg := <-c.controlCh:
-			if len(msg) > 0 && msg[0] == byte(msgType) {
-				return nil
-			}
-		case <-timer.C:
-			return fmt.Errorf("timeout waiting for message type %d", msgType)
-		case <-c.done:
-			return fmt.Errorf("control plane closed")
 		}
 	}
 }

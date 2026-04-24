@@ -230,6 +230,9 @@ func (e *ESPChannel) Send(l2tpPacket []byte) error {
 	}
 
 	// RFC 3948: UDP-encapsulated ESP has NO non-ESP marker (marker is only for IKE on :4500).
+	if e.debug {
+		log.Printf("[ESP] TX %d bytes to %s:\n%s", len(espPacket), e.serverAddr, hexDump(espPacket))
+	}
 	_, err = e.conn.WriteToUDP(espPacket, e.serverAddr)
 	if err != nil {
 		return fmt.Errorf("sending ESP packet: %w", err)
