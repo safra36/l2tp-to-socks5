@@ -23,9 +23,9 @@ type ESPChannel struct {
 	debug      bool
 
 	// Outbound (our) ESP SA
-	outSPI   uint32
-	outSeqNo uint32
-	outEncKey []byte
+	outSPI     uint32
+	outSeqNo   uint32
+	outEncKey  []byte
 	outAuthKey []byte
 
 	// Inbound (server's) ESP SA
@@ -44,23 +44,46 @@ type ESPChannel struct {
 	// Block ciphers (cached)
 	outBlock cipher.Block
 	inBlock  cipher.Block
+
+	// Phase 1 keys for decrypting IKE notifications
+	phase1EncKey  []byte
+	phase1IV      []byte
+	phase1HashAlg uint16
+	phase1EncAlg  uint16
+
+	// Optional pcap writer for packet capture
+	pcap *PcapWriter
 }
 
 // NewESPChannel creates a new ESP channel from the Phase 2 configuration.
 func NewESPChannel(cfg ESPChannelConfig, conn *net.UDPConn, serverAddr *net.UDPAddr, natT bool, debug bool) (*ESPChannel, error) {
+	return newESPChannel(cfg, conn, serverAddr, natT, debug, nil)
+}
+
+// NewESPChannelWithPcap creates a new ESP channel with optional pcap capture.
+func NewESPChannelWithPcap(cfg ESPChannelConfig, conn *net.UDPConn, serverAddr *net.UDPAddr, natT bool, debug bool, pcap *PcapWriter) (*ESPChannel, error) {
+	return newESPChannel(cfg, conn, serverAddr, natT, debug, pcap)
+}
+
+func newESPChannel(cfg ESPChannelConfig, conn *net.UDPConn, serverAddr *net.UDPAddr, natT bool, debug bool, pcap *PcapWriter) (*ESPChannel, error) {
 	ch := &ESPChannel{
-		conn:       conn,
-		serverAddr: serverAddr,
-		debug:      debug,
-		outSPI:     cfg.OutSPI,
-		inSPI:      cfg.InSPI,
-		outEncKey:  cfg.OutEncKey,
-		outAuthKey: cfg.OutAuthKey,
-		inEncKey:   cfg.InEncKey,
-		inAuthKey:  cfg.InAuthKey,
-		encAlg:     cfg.EncAlg,
-		authAlg:    cfg.AuthAlg,
-		natT:       natT,
+		conn:          conn,
+		serverAddr:    serverAddr,
+		debug:         debug,
+		outSPI:        cfg.OutSPI,
+		inSPI:         cfg.InSPI,
+		outEncKey:     cfg.OutEncKey,
+		outAuthKey:    cfg.OutAuthKey,
+		inEncKey:      cfg.InEncKey,
+		inAuthKey:     cfg.InAuthKey,
+		encAlg:        cfg.EncAlg,
+		authAlg:       cfg.AuthAlg,
+		natT:          natT,
+		phase1EncKey:  cfg.Phase1EncKey,
+		phase1IV:      cfg.Phase1IV,
+		phase1HashAlg: cfg.Phase1HashAlg,
+		phase1EncAlg:  cfg.Phase1EncAlg,
+		pcap:          pcap,
 	}
 
 	var err error
@@ -82,6 +105,10 @@ func (e *ESPChannel) Encrypt(plaintext []byte) ([]byte, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
+	if e.debug {
+		log.Printf("[ESP] L2TP plaintext (%d bytes):\n%s", len(plaintext), hexDump(plaintext))
+	}
+
 	// Transport-mode ESP wraps UDP/1701 + L2TP. Prepend inner UDP header.
 	udpHdr := make([]byte, 8)
 	binary.BigEndian.PutUint16(udpHdr[0:2], 1701) // src port
@@ -89,6 +116,9 @@ func (e *ESPChannel) Encrypt(plaintext []byte) ([]byte, error) {
 	binary.BigEndian.PutUint16(udpHdr[4:6], uint16(8+len(plaintext)))
 	// checksum = 0 (IPv4 UDP checksum is optional; with NAT-T transport mode it's typically zero)
 	plaintext = append(udpHdr, plaintext...)
+	if e.debug {
+		log.Printf("[ESP] inner-UDP+L2TP (%d bytes):\n%s", len(plaintext), hexDump(plaintext))
+	}
 
 	e.outSeqNo++
 
@@ -136,10 +166,13 @@ func (e *ESPChannel) Encrypt(plaintext []byte) ([]byte, error) {
 	espPacket = append(espPacket, icv...)
 
 	if e.debug {
-		// Only log occasionally to avoid spam
-		if e.outSeqNo%100 == 1 {
-			// log.Printf("[ESP] encrypt: SPI=0x%08x seq=%d len=%d", e.outSPI, e.outSeqNo, len(espPacket))
-		}
+		log.Printf("[ESP] encrypt: SPI=0x%08x seq=%d innerLen=%d padLen=%d totalLen=%d iv=%x",
+			e.outSPI, e.outSeqNo, len(plaintext)-8, padLen, len(espPacket), iv)
+		log.Printf("[ESP] padded plaintext (%d bytes, encAlg=0x%04x, encKey=%x):\n%s",
+			len(padded), e.encAlg, e.outEncKey, hexDump(padded))
+		log.Printf("[ESP] ICV input (%d bytes, authAlg=0x%04x, authKey=%x): %x",
+			len(espPacket)-len(icv), e.authAlg, e.outAuthKey, espPacket[:len(espPacket)-len(icv)])
+		log.Printf("[ESP] ICV (%d bytes): %x", len(icv), icv)
 	}
 
 	return espPacket, nil
@@ -162,7 +195,10 @@ func (e *ESPChannel) Decrypt(packet []byte) ([]byte, error) {
 	seqNo := binary.BigEndian.Uint32(packet[4:8])
 
 	if spi != e.inSPI {
-		return nil, fmt.Errorf("ESP SPI mismatch: got 0x%08x, want 0x%08x", spi, e.inSPI)
+		return nil, fmt.Errorf("ESP SPI mismatch: got 0x%08x, want 0x%08x (seq=%d)", spi, e.inSPI, seqNo)
+	}
+	if e.debug {
+		log.Printf("[ESP] decrypt: SPI=0x%08x seq=%d totalLen=%d", spi, seqNo, len(packet))
 	}
 
 	// Anti-replay check (64-packet bitmap window per RFC 4303 §3.4.3).
@@ -215,8 +251,17 @@ func (e *ESPChannel) Decrypt(packet []byte) ([]byte, error) {
 	e.inReplay.update(seqNo)
 
 	payload := decrypted[:len(decrypted)-padLen-2]
+	nextHdr := decrypted[len(decrypted)-1]
+	if e.debug {
+		log.Printf("[ESP] decrypt OK: nextHdr=%d padLen=%d innerLen=%d", nextHdr, padLen, len(payload))
+	}
 	// Strip inner UDP/1701 header (transport mode).
-	if len(payload) >= 8 {
+	if nextHdr == 17 && len(payload) >= 8 {
+		if e.debug {
+			srcPort := binary.BigEndian.Uint16(payload[0:2])
+			dstPort := binary.BigEndian.Uint16(payload[2:4])
+			log.Printf("[ESP] inner UDP: src=%d dst=%d", srcPort, dstPort)
+		}
 		payload = payload[8:]
 	}
 	return payload, nil
@@ -238,6 +283,11 @@ func (e *ESPChannel) Send(l2tpPacket []byte) error {
 		return fmt.Errorf("sending ESP packet: %w", err)
 	}
 
+	// Write to pcap if enabled
+	if e.pcap != nil {
+		e.pcap.WritePacket(espPacket, false)
+	}
+
 	return nil
 }
 
@@ -255,22 +305,38 @@ func (e *ESPChannel) Receive() ([]byte, error) {
 
 		// Skip NAT-T keepalive
 		if len(data) == 1 && data[0] == NATTKeepaliveByte {
+			if e.debug {
+				log.Printf("[ESP] RX NAT-T keepalive (%d byte)", n)
+			}
 			continue
 		}
 
 		// On NAT-T port, zero-prefixed packets are IKE (informational/DPD), not ESP — skip.
 		if e.natT && len(data) >= 4 && data[0] == 0 && data[1] == 0 && data[2] == 0 && data[3] == 0 {
+			if e.debug {
+				log.Printf("[ESP] RX IKE notification (%d bytes), skipping:\n%s", n, hexDump(data))
+				e.decryptNotification(data[4:]) // skip non-ESP marker
+			}
 			continue
 		}
 
 		// Check if this is an ESP packet (non-zero SPI)
 		if !IsESPHeader(data) {
+			if e.debug {
+				log.Printf("[ESP] RX non-ESP packet (%d bytes), skipping:\n%s", n, hexDump(data))
+			}
 			continue
 		}
 
 		if e.debug {
 			log.Printf("[ESP] RX %d bytes SPI=%x", len(data), data[:4])
 		}
+
+		// Write to pcap if enabled
+		if e.pcap != nil {
+			e.pcap.WritePacket(data, true)
+		}
+
 		plaintext, err := e.Decrypt(data)
 		if err != nil {
 			if e.debug {
@@ -283,6 +349,219 @@ func (e *ESPChannel) Receive() ([]byte, error) {
 		}
 
 		return plaintext, nil
+	}
+}
+
+// decryptNotification attempts to decrypt an IKE notification using Phase 1 keys.
+func (e *ESPChannel) decryptNotification(ikeData []byte) {
+	if len(e.phase1EncKey) == 0 || len(e.phase1IV) == 0 {
+		return
+	}
+	if len(ikeData) < ISAKMPHeaderSize {
+		log.Printf("[ESP]   notification too short to decrypt (%d bytes)", len(ikeData))
+		return
+	}
+
+	// Parse ISAKMP header
+	exchType := ikeData[18]
+	flags := ikeData[19]
+	msgID := binary.BigEndian.Uint32(ikeData[20:24])
+	encLen := binary.BigEndian.Uint32(ikeData[24:28])
+
+	log.Printf("[ESP]   notification: exchange=%d flags=0x%02x msgID=%08x len=%d", exchType, flags, msgID, encLen)
+
+	if flags&0x01 == 0 {
+		log.Printf("[ESP]   notification not encrypted, cannot decrypt")
+		return
+	}
+
+	encrypted := ikeData[ISAKMPHeaderSize:]
+	if len(encrypted) == 0 {
+		return
+	}
+
+	encAlg := e.phase1EncAlg
+	if encAlg == 0 {
+		encAlg = EncAlg3DES_CBC
+	}
+	hashAlg := e.phase1HashAlg
+	if hashAlg == 0 {
+		hashAlg = HashAlgSHA1
+	}
+
+	block, err := NewCipher(encAlg, e.phase1EncKey)
+	if err != nil {
+		log.Printf("[ESP]   cannot create cipher: %v", err)
+		return
+	}
+
+	bs := block.BlockSize()
+	if len(encrypted)%bs != 0 {
+		log.Printf("[ESP]   encrypted data not multiple of block size (%d %% %d = %d)", len(encrypted), bs, len(encrypted)%bs)
+		return
+	}
+
+	// IV for an Informational message = first bs bytes of hash(Phase1_IV | MessageID).
+	msgIDBytes := ikeData[20:24]
+	derivedIV := deriveQMIV(hashAlg, e.phase1IV, msgIDBytes, bs)
+	log.Printf("[ESP]   info IV derived from phase1IV=%x msgID=%x → %x", e.phase1IV, msgIDBytes, derivedIV)
+
+	decrypted := make([]byte, len(encrypted))
+	cbc := cipher.NewCBCDecrypter(block, derivedIV)
+	cbc.CryptBlocks(decrypted, encrypted)
+	log.Printf("[ESP]   decrypted body:\n%s", hexDump(decrypted))
+
+	// Parse decrypted payloads
+	if len(decrypted) < 4 {
+		log.Printf("[ESP]   decrypted data too short (%d bytes)", len(decrypted))
+		return
+	}
+
+	// Remove padding
+	padLen := int(decrypted[len(decrypted)-1])
+	if padLen > bs || padLen+2 > len(decrypted) {
+		log.Printf("[ESP]   invalid padding length: %d", padLen)
+		// Try to parse anyway
+	} else {
+		decrypted = decrypted[:len(decrypted)-padLen-1]
+	}
+
+	// First payload type comes from ISAKMP header NextPayload field (byte 16).
+	// Each payload's header has [NextPayload(1) | Reserved(1) | Length(2) | Body...].
+	curType := ikeData[16]
+	offset := 0
+	for offset+4 <= len(decrypted) && curType != 0 {
+		nextPayload := decrypted[offset]
+		payloadLen := int(binary.BigEndian.Uint16(decrypted[offset+2 : offset+4]))
+		if payloadLen < 4 || offset+payloadLen > len(decrypted) {
+			break
+		}
+		payloadData := decrypted[offset : offset+payloadLen]
+
+		switch curType {
+		case 11: // Notify
+			// RFC 2408 §3.8: Notify payload body = DOI(4) + ProtocolID(1) + SPISize(1) + NotifyType(2) + SPI + Data
+			if payloadLen >= 12 {
+				doi := binary.BigEndian.Uint32(payloadData[4:8])
+				protoID := payloadData[8]
+				spiSize := payloadData[9]
+				notifyType := binary.BigEndian.Uint16(payloadData[10:12])
+				log.Printf("[ESP]   NOTIFY: DOI=%d proto=%d spiSize=%d type=0x%04x (%s)",
+					doi, protoID, spiSize, notifyType, notifyTypeName(notifyType))
+				if spiSize > 0 && payloadLen >= 12+int(spiSize) {
+					log.Printf("[ESP]     SPI: %x", payloadData[12:12+spiSize])
+				}
+				if payloadLen > 12+int(spiSize) {
+					log.Printf("[ESP]     data: %x", payloadData[12+spiSize:])
+				}
+			}
+		case 12: // Delete
+			log.Printf("[ESP]   DELETE payload: %x", payloadData[4:])
+		case 8: // Hash
+			log.Printf("[ESP]   HASH payload (%d bytes): %x", payloadLen-4, payloadData[4:])
+		default:
+			log.Printf("[ESP]   payload type %d (%d bytes): %x", curType, payloadLen-4, payloadData[4:])
+		}
+
+		curType = nextPayload
+		offset += payloadLen
+	}
+}
+
+func notifyTypeName(t uint16) string {
+	switch t {
+	case 1:
+		return "INVALID_PAYLOAD_TYPE"
+	case 2:
+		return "DOI_NOT_SUPPORTED"
+	case 3:
+		return "SITUATION_NOT_SUPPORTED"
+	case 4:
+		return "INVALID_COOKIE"
+	case 5:
+		return "INVALID_MAJOR_VERSION"
+	case 6:
+		return "INVALID_MINOR_VERSION"
+	case 7:
+		return "INVALID_EXCHANGE_TYPE"
+	case 8:
+		return "INVALID_FLAGS"
+	case 9:
+		return "INVALID_MESSAGE_ID"
+	case 10:
+		return "INVALID_PROTOCOL_ID"
+	case 11:
+		return "INVALID_SPI"
+	case 12:
+		return "INVALID_TRANSFORM_ID"
+	case 13:
+		return "ATTRIBUTES_NOT_SUPPORTED"
+	case 14:
+		return "NO_PROPOSAL_CHOSEN"
+	case 15:
+		return "BAD_PROPOSAL_SYNTAX"
+	case 16:
+		return "PAYLOAD_MALFORMED"
+	case 17:
+		return "INVALID_KEY_INFORMATION"
+	case 18:
+		return "INVALID_ID_INFORMATION"
+	case 19:
+		return "INVALID_CERT_ENCODING"
+	case 20:
+		return "INVALID_CERTIFICATE"
+	case 21:
+		return "CERT_TYPE_UNSUPPORTED"
+	case 22:
+		return "INVALID_CERT_AUTHORITY"
+	case 23:
+		return "INVALID_HASH_INFORMATION"
+	case 24:
+		return "AUTHENTICATION_FAILED"
+	case 25:
+		return "INVALID_SIGNATURE"
+	case 26:
+		return "ADDRESS_NOTIFICATION"
+	case 27:
+		return "NOTIFY_SA_LIFETIME"
+	case 28:
+		return "CERTIFICATE_UNAVAILABLE"
+	case 29:
+		return "UNSUPPORTED_EXCHANGE_TYPE"
+	case 30:
+		return "UNEQUAL_PAYLOAD_LENGTHS"
+	case 31:
+		return "Connected"
+	case 32:
+		return "Additional 4-5"
+	case 36138:
+		return "NAT_DETECTION_ORIGINAL_ADDRESS"
+	case 16384:
+		return "INITIAL_CONTACT"
+	case 16385:
+		return "SET_WINDOW_SIZE"
+	case 16386:
+		return "ADDITIONAL_TS_POSSIBLE"
+	case 16387:
+		return "IPCOMP_SUPPORTED"
+	case 16388:
+		return "NAT_DETECTION_SOURCE_IP_v2"
+	case 16389:
+		return "NAT_DETECTION_DESTINATION_IP_v2"
+	case 16390:
+		return "IKEV2_FRAGMENTATION_SUPPORTED"
+	case 16391:
+		return "SIGNATURE_HASH_ALGORITHMS"
+	case 36136:
+		return "R_U_THERE (DPD request, RFC 3706)"
+	case 36137:
+		return "R_U_THERE_ACK (DPD response, RFC 3706)"
+	case 40501:
+		return "HEARTBEAT_NOTIFY"
+	case 40502:
+		return "HEARTBEAT_REQUEST"
+	default:
+		return fmt.Sprintf("unknown(%d)", t)
 	}
 }
 
@@ -334,7 +613,7 @@ func (w *replayWindow) update(seqNo uint32) {
 		if shift >= 64 {
 			w.bits = 1
 		} else {
-			w.bits = (w.bits<<shift) | 1
+			w.bits = (w.bits << shift) | 1
 		}
 		w.last = seqNo
 	} else {

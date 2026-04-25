@@ -721,6 +721,12 @@ const (
 const (
 	EncapModeTunnel    uint16 = 1
 	EncapModeTransport uint16 = 2
+	// NAT-T draft-ietf-ipsec-nat-t-ike-02 (Windows, strongSwan default)
+	EncapModeUDPTunnelDraft    uint16 = 61443
+	EncapModeUDPTransportDraft uint16 = 61444
+	// NAT-T RFC 3947
+	EncapModeUDPTunnelRFC    uint16 = 3
+	EncapModeUDPTransportRFC uint16 = 4
 )
 
 // SA attribute type constants for TV format

@@ -37,9 +37,9 @@ type ControlPlane struct {
 	sessionEstablished bool
 
 	// Channels
-	pppFrameCh   chan []byte    // PPP frames from data plane
-	controlCh    chan []byte    // control messages from receive loop
-	DisconnectCh chan struct{}  // closed when server tears down the tunnel (StopCCN/CDN)
+	pppFrameCh   chan []byte   // PPP frames from data plane
+	controlCh    chan []byte   // control messages from receive loop
+	DisconnectCh chan struct{} // closed when server tears down the tunnel (StopCCN/CDN)
 
 	done chan struct{}
 }
@@ -139,7 +139,10 @@ func (c *ControlPlane) sccrqAVPs() []*AVP {
 		NewProtocolVersionAVP(0x0100),
 		NewFramingCapAVP(true, true),
 		NewBearerCapAVP(true, true),
+		NewTieBreakerAVP(),
 		NewHostNameAVP("l2tpproxy"),
+		NewVendorNameAVP("l2tpproxy"),
+		NewFirmwareRevisionAVP(0),
 		NewAssignedTunnelIDAVP(c.ourTunnelID),
 		NewRxWindowSizeAVP(c.rxWindowSize),
 	}
@@ -220,17 +223,14 @@ func (c *ControlPlane) sendAndAwait(avps []*AVP, expectMsg uint16, timeout time.
 func (c *ControlPlane) sendZLB() error {
 	// Zero-Length Body ACK
 	header := L2TPControlHeader{
-		Length:     0, // will be set
-		TunnelID:   c.peerTunnelID,
-		SessionID:  0,
-		Ns:         c.ns,
-		Nr:         c.nr,
+		Length:    11, // header only (no AVPs)
+		TunnelID:  c.peerTunnelID,
+		SessionID: 0,
+		Ns:        c.ns,
+		Nr:        c.nr,
 	}
 
 	data := header.Marshal()
-	// ZLB has no AVPs, length = header size (12 bytes with L=1, S=1)
-	binary.BigEndian.PutUint16(data[2:4], uint16(len(data)))
-
 	return c.sendFunc(data)
 }
 
@@ -258,7 +258,7 @@ func (c *ControlPlane) marshalControl(avps []*AVP) ([]byte, error) {
 	}
 
 	header := L2TPControlHeader{
-		Length:    uint16(12 + len(avpData)),
+		Length:    uint16(11 + len(avpData)), // 11-byte header + AVPs
 		TunnelID:  c.peerTunnelID,
 		SessionID: 0,
 		Ns:        ns,
@@ -267,7 +267,6 @@ func (c *ControlPlane) marshalControl(avps []*AVP) ([]byte, error) {
 
 	data := header.Marshal()
 	data = append(data, avpData...)
-	binary.BigEndian.PutUint16(data[2:4], header.Length)
 
 	if c.debug {
 		msgType := uint16(0)
@@ -472,57 +471,54 @@ type L2TPControlHeader struct {
 }
 
 // Marshal serializes the control header.
+// RFC 2661 §4.1: flags are 8 bits, then Length is 16 bits, then Tunnel ID, Session ID, Ns, Nr.
 func (h *L2TPControlHeader) Marshal() []byte {
-	// T=1, L=1, S=1, Ver=2 → 0xC802
-	// Wait, let me re-check the bit layout:
-	// Bit 0: T (1 = control)
-	// Bit 1: L (1 = length present)
-	// Bit 2: reserved
-	// Bit 3: reserved
-	// Bit 4: S (1 = sequence present)
-	// Bit 5: reserved
-	// Bits 6-7: Ver (2)
-	flags := uint16(0xC802) // T=1, L=1, S=1, Ver=2
-
-	buf := make([]byte, 12)
-	binary.BigEndian.PutUint16(buf[0:2], flags)
-	binary.BigEndian.PutUint16(buf[2:4], h.Length)
-	binary.BigEndian.PutUint16(buf[4:6], h.TunnelID)
-	binary.BigEndian.PutUint16(buf[6:8], h.SessionID)
-	binary.BigEndian.PutUint16(buf[8:10], h.Ns)
-	binary.BigEndian.PutUint16(buf[10:12], h.Nr)
+	// Byte 0: T=1, L=1, x=0, x=0, S=1, x=0, Ver=2 → 1100_1010 = 0xCA
+	// Byte 1-2: Length (big-endian 16 bits)
+	// Byte 3-4: Tunnel ID
+	// Byte 5-6: Session ID
+	// Byte 7-8: Ns
+	// Byte 9-10: Nr
+	buf := make([]byte, 11)
+	buf[0] = 0xCA // T=1, L=1, S=1, Ver=2
+	binary.BigEndian.PutUint16(buf[1:3], h.Length)
+	binary.BigEndian.PutUint16(buf[3:5], h.TunnelID)
+	binary.BigEndian.PutUint16(buf[5:7], h.SessionID)
+	binary.BigEndian.PutUint16(buf[7:9], h.Ns)
+	binary.BigEndian.PutUint16(buf[9:11], h.Nr)
 	return buf
 }
 
 // HeaderLen returns the header length based on flags.
 func (h *L2TPControlHeader) HeaderLen() int {
-	return 12 // with L=1, S=1
+	return 11 // flags(1) + length(2) + tunnelID(2) + sessionID(2) + ns(2) + nr(2)
 }
 
 // UnmarshalControlHeader parses an L2TP control header.
 func UnmarshalControlHeader(data []byte) (*L2TPControlHeader, error) {
-	if len(data) < 12 {
+	if len(data) < 11 {
 		return nil, fmt.Errorf("L2TP control header too short: %d", len(data))
 	}
 
-	flags := binary.BigEndian.Uint16(data[0:2])
+	// Byte 0: flags (T, L, S, Ver)
+	flags := data[0]
 
 	// Check T bit (must be 1 for control)
-	if flags&0x8000 == 0 {
+	if flags&0x80 == 0 {
 		return nil, fmt.Errorf("not a control message")
 	}
 
 	h := &L2TPControlHeader{
-		Length:    binary.BigEndian.Uint16(data[2:4]),
-		TunnelID:  binary.BigEndian.Uint16(data[4:6]),
-		SessionID: binary.BigEndian.Uint16(data[6:8]),
+		Length:    binary.BigEndian.Uint16(data[1:3]),
+		TunnelID:  binary.BigEndian.Uint16(data[3:5]),
+		SessionID: binary.BigEndian.Uint16(data[5:7]),
 	}
 
-	// Check S bit for sequence numbers
-	if flags&0x0800 != 0 {
-		if len(data) >= 12 {
-			h.Ns = binary.BigEndian.Uint16(data[8:10])
-			h.Nr = binary.BigEndian.Uint16(data[10:12])
+	// Check S bit for sequence numbers (bit 4 of flags byte)
+	if flags&0x08 != 0 {
+		if len(data) >= 11 {
+			h.Ns = binary.BigEndian.Uint16(data[7:9])
+			h.Nr = binary.BigEndian.Uint16(data[9:11])
 		}
 	}
 

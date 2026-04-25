@@ -1,56 +1,57 @@
 package l2tp
 
 import (
+	"crypto/rand"
 	"encoding/binary"
 	"fmt"
 )
 
 // AVP (Attribute-Value-Pair) types from RFC 2661 §4.4.
 const (
-	AVPTypeMessageType        = 0
-	AVPTypeResultCode         = 1
-	AVPTypeProtocolVersion    = 2
-	AVPTypeFramingCap         = 3
-	AVPTypeBearerCap          = 4
-	AVPTypeTieBreaker         = 5
-	AVPTypeFirmwareRevision   = 6
-	AVPTypeHostName           = 7
-	AVPTypeVendorName         = 8
-	AVPTypeAssignedTunnelID   = 9
-	AVPTypeRxWindowSize       = 10
-	AVPTypeChallenge          = 11
-	AVPTypeQ931CauseCode      = 12
-	AVPTypeChallengeResponse  = 13
-	AVPTypeAssignedSessionID  = 14
-	AVPTypeCallSerialNumber   = 15
-	AVPTypeMinimumBPS         = 16
-	AVPTypeMaximumBPS         = 17
-	AVPTypeBearerType         = 18
-	AVPTypeFramingType        = 19
-	AVPTypeCalledNumber       = 21
-	AVPTypeCallingNumber      = 22
-	AVPTypeSubAddress         = 23
-	AVPTypeConnectSpeed       = 24
-	AVPTypePhysicalChannelID  = 25
-	AVPTypePrivateGroupID     = 37
+	AVPTypeMessageType       = 0
+	AVPTypeResultCode        = 1
+	AVPTypeProtocolVersion   = 2
+	AVPTypeFramingCap        = 3
+	AVPTypeBearerCap         = 4
+	AVPTypeTieBreaker        = 5
+	AVPTypeFirmwareRevision  = 6
+	AVPTypeHostName          = 7
+	AVPTypeVendorName        = 8
+	AVPTypeAssignedTunnelID  = 9
+	AVPTypeRxWindowSize      = 10
+	AVPTypeChallenge         = 11
+	AVPTypeQ931CauseCode     = 12
+	AVPTypeChallengeResponse = 13
+	AVPTypeAssignedSessionID = 14
+	AVPTypeCallSerialNumber  = 15
+	AVPTypeMinimumBPS        = 16
+	AVPTypeMaximumBPS        = 17
+	AVPTypeBearerType        = 18
+	AVPTypeFramingType       = 19
+	AVPTypeCalledNumber      = 21
+	AVPTypeCallingNumber     = 22
+	AVPTypeSubAddress        = 23
+	AVPTypeConnectSpeed      = 24
+	AVPTypePhysicalChannelID = 25
+	AVPTypePrivateGroupID    = 37
 )
 
 // L2TP message types.
 const (
-	MsgTypeSCCRQ = 1
-	MsgTypeSCCRP = 2
-	MsgTypeSCCCN = 3
+	MsgTypeSCCRQ   = 1
+	MsgTypeSCCRP   = 2
+	MsgTypeSCCCN   = 3
 	MsgTypeStopCCN = 4
-	MsgTypeHello = 6
-	MsgTypeOCRQ  = 7
-	MsgTypeOCRP  = 8
-	MsgTypeOCCN  = 9
-	MsgTypeICRQ  = 10
-	MsgTypeICRP  = 11
-	MsgTypeICCN  = 12
-	MsgTypeCDN   = 14
-	MsgTypeWEN   = 15
-	MsgTypeSLI   = 16
+	MsgTypeHello   = 6
+	MsgTypeOCRQ    = 7
+	MsgTypeOCRP    = 8
+	MsgTypeOCCN    = 9
+	MsgTypeICRQ    = 10
+	MsgTypeICRP    = 11
+	MsgTypeICCN    = 12
+	MsgTypeCDN     = 14
+	MsgTypeWEN     = 15
+	MsgTypeSLI     = 16
 )
 
 // AVP represents an L2TP Attribute-Value-Pair.
@@ -191,6 +192,29 @@ func NewRxWindowSizeAVP(size uint16) *AVP {
 	val := make([]byte, 2)
 	binary.BigEndian.PutUint16(val, size)
 	return &AVP{Mandatory: true, AttrType: AVPTypeRxWindowSize, Value: val}
+}
+
+// NewTieBreakerAVP creates a Tie-Breaker AVP with a random 8-byte value.
+// RFC 2661 §4.4.5: If two peers both attempt to establish a tunnel to each
+// other simultaneously, the Tie-Breaker determines which side becomes the LAC.
+func NewTieBreakerAVP() *AVP {
+	val := make([]byte, 8)
+	_, _ = rand.Read(val)
+	return &AVP{AttrType: AVPTypeTieBreaker, Value: val}
+}
+
+// NewVendorNameAVP creates a Vendor-Name AVP.
+// Some L2TP servers require this AVP in SCCRQ.
+func NewVendorNameAVP(name string) *AVP {
+	return &AVP{Mandatory: true, AttrType: AVPTypeVendorName, Value: []byte(name)}
+}
+
+// NewFirmwareRevisionAVP creates a Firmware-Revision AVP.
+// Some L2TP servers require this AVP in SCCRQ.
+func NewFirmwareRevisionAVP(revision uint16) *AVP {
+	val := make([]byte, 2)
+	binary.BigEndian.PutUint16(val, revision)
+	return &AVP{AttrType: AVPTypeFirmwareRevision, Value: val}
 }
 
 // NewAssignedSessionIDAVP creates an Assigned-Session-ID AVP.

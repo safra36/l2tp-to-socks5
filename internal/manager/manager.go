@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"log"
 	"net"
-	"os"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -35,7 +34,7 @@ type Manager struct {
 
 	// Phase 1 state for rekey
 	initiatorCookie [8]byte
-	responderCookie  [8]byte
+	responderCookie [8]byte
 	encKey          []byte
 	hashAlg         uint16
 	encAlg          uint16
@@ -51,20 +50,20 @@ type Manager struct {
 	l2tpKeepalive  *l2tp.KeepaliveManager
 	dpd            *ikePkg.DPDHandler
 	socks5Server   *proxy.SOCKS5Server
-	httpProxy       *proxy.HTTPProxy
-	healthServer    *health.Server
-	reconnectState  *ReconnectState
+	httpProxy      *proxy.HTTPProxy
+	healthServer   *health.Server
+	reconnectState *ReconnectState
 
 	// Proxy dialer (set after PPP negotiation)
 	dialer *netstack.Dialer
 
 	// Rekey timers
-	ikeRekeyTimer  *time.Timer
-	espRekeyTimer   *time.Timer
+	ikeRekeyTimer *time.Timer
+	espRekeyTimer *time.Timer
 
 	// Connection status
 	established atomic.Bool
-	phase1Time time.Time
+	phase1Time  time.Time
 }
 
 // New creates a new Manager.
@@ -231,8 +230,23 @@ func (m *Manager) connect() error {
 	}
 
 	// --- 4. ESP channel ---
-	espCh, err := ikePkg.NewESPChannel(*espCfg, conn, serverAddr, m.natDetected, m.debug)
+	var pcapWriter *ikePkg.PcapWriter
+	if m.cfg.VPN.PcapPath != "" {
+		pcapWriter, err = ikePkg.NewPcapWriter(m.cfg.VPN.PcapPath)
+		if err != nil {
+			conn.Close()
+			return fmt.Errorf("creating pcap writer: %w", err)
+		}
+		if m.debug {
+			log.Printf("[manager] pcap capture enabled: %s", m.cfg.VPN.PcapPath)
+		}
+	}
+
+	espCh, err := ikePkg.NewESPChannelWithPcap(*espCfg, conn, serverAddr, m.natDetected, m.debug, pcapWriter)
 	if err != nil {
+		if pcapWriter != nil {
+			pcapWriter.Close()
+		}
 		conn.Close()
 		return fmt.Errorf("creating ESP channel: %w", err)
 	}
@@ -347,14 +361,14 @@ func (m *Manager) connect() error {
 		}
 	}
 
-	// Start ESP → netstack packet injection loop
-	// This runs in a goroutine to continuously drain ESP and inject into netstack
-	espRecvDone := make(chan struct{})
+	// Start L2TP → netstack packet injection loop
+	// This runs in a goroutine to continuously drain L2TP PPP frames and inject into netstack
+	l2tpRecvDone := make(chan struct{})
 	m.shutdownWg.Add(1)
 	go func() {
 		defer m.shutdownWg.Done()
-		m.espReceiveLoop(espCh, vpnStack)
-		close(espRecvDone)
+		m.l2tpReceiveLoop(l2tpCP, vpnStack)
+		close(l2tpRecvDone)
 	}()
 
 	// --- 8. Start proxies ---
@@ -404,7 +418,7 @@ func (m *Manager) connect() error {
 			Dialer:   dialer,
 			Username: m.cfg.Proxy.HTTPUser,
 			Password: m.cfg.Proxy.HTTPPass,
-			Debug:   m.debug,
+			Debug:    m.debug,
 		})
 		m.shutdownWg.Add(1)
 		go func() {
@@ -483,8 +497,7 @@ func (m *Manager) connect() error {
 	// Stop DPD
 	dpdH.Stop()
 
-	// Stop ESP receive loop
-	close(espRecvDone)
+	// Stop L2TP receive loop (closes when L2TP control plane shuts down)
 
 	// Drain ESP
 	m.mu.RLock()
@@ -519,68 +532,24 @@ func (m *Manager) connect() error {
 	return nil
 }
 
-// espReceiveLoop continuously receives ESP packets and injects into netstack.
-func (m *Manager) espReceiveLoop(espCh *ikePkg.ESPChannel, vs *netstack.VPNStack) {
+// l2tpReceiveLoop continuously receives L2TP PPP data frames and injects into netstack.
+// The L2TP control plane's recvLoop handles all ESP packets and separates them into
+// control messages (for handshake) and data frames (sent to pppFrameCh).
+func (m *Manager) l2tpReceiveLoop(l2tpCP *l2tp.ControlPlane, vs *netstack.VPNStack) {
+	pppFrameCh := l2tpCP.GetPPPFrameChannel()
+
 	for {
 		select {
 		case <-m.done:
 			return
-		default:
-		}
-
-		// Set a short timeout so we can check m.done periodically
-		m.mu.RLock()
-		conn := m.conn
-		m.mu.RUnlock()
-
-		if conn == nil {
-			return
-		}
-
-		// Non-blocking receive using SetReadDeadline
-		conn.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
-
-		plaintext, err := espCh.Receive()
-		if err != nil {
-			// Timeout is expected; check for shutdown
-			if os.IsTimeout(err) {
-				continue
+		case frame, ok := <-pppFrameCh:
+			if !ok {
+				// Channel closed, L2TP control plane shut down
+				return
 			}
-			if m.debug {
-				log.Printf("[manager] ESP receive error: %v", err)
-			}
-			// Disconnection — signal via done channel
-			select {
-			case <-m.done:
-			default:
-				// Notify shutdown
-				select {
-				case <-m.done:
-				default:
-					// Don't block
-				}
-			}
-			return
-		}
 
-		// Decode L2TP data frame
-		_, _, _, _, payload, err := l2tp.DecodeDataFrame(plaintext)
-		if err != nil {
-			if m.debug {
-				log.Printf("[manager] L2TP decode error: %v", err)
-			}
-			continue
-		}
-
-		// Check if this is a PPP data frame
-		if len(payload) < 2 {
-			continue
-		}
-
-		// Check for PPP frame header (0xFF 0x03)
-		if payload[0] == 0xFF && payload[1] == 0x03 {
 			// Extract IP packet from PPP frame
-			ipPacket, err := ppp.ExtractIPPacket(payload)
+			ipPacket, err := ppp.ExtractIPPacket(frame)
 			if err != nil {
 				if m.debug {
 					log.Printf("[manager] PPP extract error: %v", err)

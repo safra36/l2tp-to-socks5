@@ -14,23 +14,23 @@ import (
 //	Bit 4: S=1 (sequence present)
 //	Bits 6-7: Ver=2
 func EncodeDataFrame(tunnelID, sessionID, ns, nr uint16, pppPayload []byte) []byte {
-	// Flags: T=0, L=1, S=1, Ver=2
-	// Bit layout (big-endian):
-	//   Byte 0: T=0, L=1, x=0, x=0, S=1, x=0, x=0, x=0 = 0x48
-	//   Byte 1: Ver=2 = 0x02
-	flags := uint16(0x4802)
+	// RFC 2661 data frame: T=0, L=1, S=1, Ver=2
+	// Byte 0: T=0, L=1, x=0, x=0, S=1, x=0, Ver=2 → 0100_1010 = 0x4A
+	// Bytes 1-2: Length (total frame length)
+	// Bytes 3-4: Tunnel ID
+	// Bytes 5-6: Session ID
+	// Bytes 7-8: Ns
+	// Bytes 9-10: Nr
+	headerLen := 11
+	length := uint16(headerLen + len(pppPayload))
 
-	length := uint16(10 + len(pppPayload)) // 2(flags) + 2(length) + 2(tid) + 2(sid) + 2(ns) + 2(nr) = 12, minus 2 for flags = 10
-	// Actually: total header = 12 bytes, length field = total frame length
-	length = 12 + uint16(len(pppPayload))
-
-	buf := make([]byte, 12, 12+len(pppPayload))
-	binary.BigEndian.PutUint16(buf[0:2], flags)
-	binary.BigEndian.PutUint16(buf[2:4], length)
-	binary.BigEndian.PutUint16(buf[4:6], tunnelID)
-	binary.BigEndian.PutUint16(buf[6:8], sessionID)
-	binary.BigEndian.PutUint16(buf[8:10], ns)
-	binary.BigEndian.PutUint16(buf[10:12], nr)
+	buf := make([]byte, headerLen, headerLen+len(pppPayload))
+	buf[0] = 0x4A // T=0, L=1, S=1, Ver=2
+	binary.BigEndian.PutUint16(buf[1:3], length)
+	binary.BigEndian.PutUint16(buf[3:5], tunnelID)
+	binary.BigEndian.PutUint16(buf[5:7], sessionID)
+	binary.BigEndian.PutUint16(buf[7:9], ns)
+	binary.BigEndian.PutUint16(buf[9:11], nr)
 	buf = append(buf, pppPayload...)
 
 	return buf
@@ -42,25 +42,26 @@ func DecodeDataFrame(data []byte) (tunnelID, sessionID, ns, nr uint16, payload [
 		return 0, 0, 0, 0, nil, fmt.Errorf("L2TP data frame too short: %d", len(data))
 	}
 
-	flags := binary.BigEndian.Uint16(data[0:2])
+	// Byte 0: flags (T, L, S, Ver)
+	flags := data[0]
 
 	// Check T bit (must be 0 for data)
-	if flags&0x8000 != 0 {
+	if flags&0x80 != 0 {
 		return 0, 0, 0, 0, nil, fmt.Errorf("not a data frame (T=1)")
 	}
 
-	hasLength := (flags & 0x4000) != 0
-	hasSeq := (flags & 0x0800) != 0
+	hasLength := (flags & 0x40) != 0 // L bit
+	hasSeq := (flags & 0x08) != 0    // S bit
 
-	offset := 2
+	offset := 1 // start after flags byte
 
 	var frameLen uint16
 	if hasLength {
-		if len(data) < 4 {
+		if len(data) < offset+2 {
 			return 0, 0, 0, 0, nil, fmt.Errorf("data frame too short for length")
 		}
-		frameLen = binary.BigEndian.Uint16(data[2:4])
-		offset = 4
+		frameLen = binary.BigEndian.Uint16(data[offset : offset+2])
+		offset += 2
 	}
 
 	if len(data) < offset+4 {
@@ -80,9 +81,8 @@ func DecodeDataFrame(data []byte) (tunnelID, sessionID, ns, nr uint16, payload [
 		offset += 4
 	}
 
-	// Skip offset field if present (offset size > 0)
-	// The offset field is indicated by the O bit (bit 3)
-	if flags&0x0200 != 0 {
+	// Skip offset field if present (O bit = bit 2 of flags)
+	if flags&0x02 != 0 {
 		if len(data) < offset+2 {
 			return 0, 0, 0, 0, nil, fmt.Errorf("data frame too short for offset")
 		}

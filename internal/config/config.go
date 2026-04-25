@@ -9,20 +9,21 @@ import (
 )
 
 type VPNConfig struct {
-	Server        string
-	SourcePort    int
-	PSK           string
-	Username      string
-	Password      string
-	AuthMethod    string // "chap" or "pap"
-	IKEProposals  string
-	ESPProposals  string
-	IKELifetime   int
-	IPSecLifetime int
-	MTU           int
-	AutoReconnect bool
+	Server         string
+	SourcePort     int
+	PSK            string
+	Username       string
+	Password       string
+	AuthMethod     string // "chap" or "pap"
+	IKEProposals   string
+	ESPProposals   string
+	IKELifetime    int
+	IPSecLifetime  int
+	MTU            int
+	AutoReconnect  bool
 	ReconnectDelay int
-	DNS           string // comma-separated override
+	DNS            string // comma-separated override
+	PcapPath       string // path to pcap file for packet capture (empty = disabled)
 }
 
 type ProxyConfig struct {
@@ -35,8 +36,8 @@ type ProxyConfig struct {
 }
 
 type HealthConfig struct {
-	BindAddress       string
-	CheckAlive        string
+	BindAddress        string
+	CheckAlive         string
 	CheckAliveInterval int
 }
 
@@ -109,6 +110,7 @@ func Load(path string) (*Config, error) {
 		cfg.VPN.ReconnectDelay = v
 	}
 	cfg.VPN.DNS = vpnSec.Key("DNS").String()
+	cfg.VPN.PcapPath = vpnSec.Key("PcapPath").String()
 
 	socksSec := f.Section("Socks5")
 	cfg.Proxy.Socks5Bind = socksSec.Key("BindAddress").MustString("127.0.0.1:1080")
