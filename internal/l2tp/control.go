@@ -140,9 +140,6 @@ func (c *ControlPlane) sccrqAVPs() []*AVP {
 		NewFramingCapAVP(true, true),
 		NewBearerCapAVP(true, true),
 		NewTieBreakerAVP(),
-		NewHostNameAVP("l2tpproxy"),
-		NewVendorNameAVP("l2tpproxy"),
-		NewFirmwareRevisionAVP(0),
 		NewAssignedTunnelIDAVP(c.ourTunnelID),
 		NewRxWindowSizeAVP(c.rxWindowSize),
 	}
