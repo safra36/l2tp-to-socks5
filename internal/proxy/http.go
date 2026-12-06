@@ -106,14 +106,8 @@ func (h *HTTPProxy) handleConn(client net.Conn) {
 	}
 
 	if req.Method != http.MethodConnect {
-		// Only support CONNECT method
-		resp := &http.Response{
-			StatusCode: 405,
-			ProtoMajor: 1,
-			ProtoMinor: 1,
-			Header:     make(http.Header),
-		}
-		resp.Write(client)
+		// Absolute-form request (GET http://host/path): forward it over the VPN.
+		h.handlePlainHTTP(client, req)
 		return
 	}
 
@@ -156,6 +150,55 @@ func (h *HTTPProxy) handleConn(client net.Conn) {
 	relay(client, remote)
 }
 
+// handlePlainHTTP forwards a non-CONNECT (plain HTTP) proxy request to the
+// origin server through the VPN and streams the response back. One request per
+// connection: hop-by-hop headers are stripped and Connection: close is forced,
+// which every HTTP client handles.
+func (h *HTTPProxy) handlePlainHTTP(client net.Conn, req *http.Request) {
+	targetAddr := req.Host
+	if targetAddr == "" && req.URL != nil {
+		targetAddr = req.URL.Host
+	}
+	if targetAddr == "" {
+		resp := &http.Response{StatusCode: 400, ProtoMajor: 1, ProtoMinor: 1, Header: make(http.Header)}
+		resp.Write(client)
+		return
+	}
+	if !strings.Contains(targetAddr, ":") {
+		targetAddr += ":80"
+	}
+
+	if h.debug {
+		log.Printf("[HTTP] %s %s", req.Method, req.URL)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	remote, err := h.dialer.DialContext(ctx, "tcp", targetAddr)
+	if err != nil {
+		if h.debug {
+			log.Printf("[HTTP] dial %s failed: %v", targetAddr, err)
+		}
+		resp := &http.Response{StatusCode: 502, ProtoMajor: 1, ProtoMinor: 1, Header: make(http.Header)}
+		resp.Write(client)
+		return
+	}
+	defer remote.Close()
+
+	// Strip proxy/hop-by-hop headers before forwarding to the origin.
+	req.Header.Del("Proxy-Connection")
+	req.Header.Del("Proxy-Authorization")
+	req.Header.Set("Connection", "close")
+	req.Close = true
+	req.RequestURI = "" // Write uses req.URL (origin-form) + Host header
+
+	if err := req.Write(remote); err != nil {
+		return
+	}
+	io.Copy(client, remote)
+}
+
 func (h *HTTPProxy) checkAuth(req *http.Request) bool {
 	authHeader := req.Header.Get("Proxy-Authorization")
 	if authHeader == "" {
@@ -178,6 +221,3 @@ func (h *HTTPProxy) checkAuth(req *http.Request) bool {
 
 	return parts[0] == h.username && parts[1] == h.password
 }
-
-// Ensure io is used (for relay function in socks5.go).
-var _ io.Reader = (*strings.Reader)(nil)

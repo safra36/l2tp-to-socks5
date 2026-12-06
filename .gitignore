@@ -1,6 +1,21 @@
+# Secrets — never commit a real config (PSK + credentials)
+l2tpproxy.conf
+
+# Binaries
+l2tpproxy
+l2tpproxy.exe
+l2tpproxy.exe~
+*.exe
+
+# Captures & session logs
+*.pcap
+*.pcapng
+*.log
+logs.txt
+network.txt
+
+# Tooling / editor state
 .claude
 .qwen
-l2tpproxy.conf
-l2tpproxy.exe
-vendor
 Plan.md
+vendor/

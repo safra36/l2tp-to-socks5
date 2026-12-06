@@ -1,6 +1,7 @@
 package l2tp
 
 import (
+	"encoding/binary"
 	"bytes"
 	"testing"
 )
@@ -112,9 +113,13 @@ func TestFindAVP(t *testing.T) {
 func TestDataFrameEncodeDecode(t *testing.T) {
 	pppFrame := []byte{0xFF, 0x03, 0x00, 0x21, 0x45, 0x00, 0x00, 0x1C}
 
-	frame := EncodeDataFrame(100, 200, 5, 10, pppFrame)
+	frame := EncodeDataFrame(100, 200, pppFrame)
 
-	tid, sid, ns, nr, payload, err := DecodeDataFrame(frame)
+	if got := binary.BigEndian.Uint16(frame[0:2]); got != 0x4002 {
+		t.Errorf("flags = %#04x, want 0x4002", got)
+	}
+
+	tid, sid, _, _, payload, err := DecodeDataFrame(frame)
 	if err != nil {
 		t.Fatalf("DecodeDataFrame: %v", err)
 	}
@@ -124,12 +129,6 @@ func TestDataFrameEncodeDecode(t *testing.T) {
 	}
 	if sid != 200 {
 		t.Errorf("sessionID = %d, want 200", sid)
-	}
-	if ns != 5 {
-		t.Errorf("ns = %d, want 5", ns)
-	}
-	if nr != 10 {
-		t.Errorf("nr = %d, want 10", nr)
 	}
 	if !bytes.Equal(payload, pppFrame) {
 		t.Errorf("payload = %x, want %x", payload, pppFrame)

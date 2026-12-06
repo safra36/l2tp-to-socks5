@@ -127,15 +127,25 @@ func (s *SOCKS5Server) handleConn(client net.Conn) {
 		return
 	}
 
-	// Select auth method
+	// Select auth method. With no credentials configured, prefer no-auth but
+	// also accept user/pass (and allow any credentials): clients like Telegram
+	// Desktop offer ONLY user/pass when their proxy dialog has credentials
+	// filled in, and rejecting the greeting leaves them stuck "connecting".
 	hasAuth := s.username != ""
 	selectedMethod := byte(socks5AuthNoAccept)
 	if !hasAuth {
-		// No auth required
 		for _, m := range methods {
 			if m == socks5AuthNone {
 				selectedMethod = socks5AuthNone
 				break
+			}
+		}
+		if selectedMethod == socks5AuthNoAccept {
+			for _, m := range methods {
+				if m == socks5AuthUserPass {
+					selectedMethod = socks5AuthUserPass
+					break
+				}
 			}
 		}
 	} else {
@@ -269,8 +279,9 @@ func (s *SOCKS5Server) handleUserPassAuth(client net.Conn) bool {
 		return false
 	}
 
-	// Verify credentials
-	if string(uname) == s.username && string(passwd) == s.password {
+	// With no credentials configured, accept whatever the client sent (it only
+	// negotiated user/pass because that's all it offered). Otherwise verify.
+	if s.username == "" || (string(uname) == s.username && string(passwd) == s.password) {
 		client.Write([]byte{0x01, 0x00}) // success
 		return true
 	}

@@ -13,7 +13,7 @@ const (
 	ExchangeMainMode    uint8 = 2
 	ExchangeAggressive  uint8 = 4
 	ExchangeQuickMode   uint8 = 32
-	ExchangeInformational uint8 = 37
+	ExchangeInformational uint8 = 5
 
 	// Flags (bit positions in the flags byte)
 	FlagEncryption  uint8 = 0x01 // E bit — encrypt after Phase 1

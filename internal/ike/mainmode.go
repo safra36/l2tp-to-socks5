@@ -36,6 +36,10 @@ type MainModeConfig struct {
 	IKELifetime int
 	Debug       bool
 
+	// XAuth credentials (optional; if set, XAuth exchange is performed after Phase 1)
+	Username string
+	Password string
+
 	// Conn is an optional pre-created UDP connection. If nil, Run() creates one.
 	// When provided, Run() will NOT close it — the caller owns its lifecycle.
 	Conn *net.UDPConn
@@ -215,6 +219,11 @@ func (s *MainModeSession) Run() (*Phase1KeyMaterial, error) {
 		log.Printf("[IKE] Phase 1 established")
 	}
 
+	// No XAuth. This is PSK L2TP/IPsec (same as the Windows client): the IKE SA is
+	// authenticated by the pre-shared key, and Username/Password are for L2TP/PPP, not
+	// IKE XAuth. XAuth is server-initiated; this server signals none (it sends DPD, not
+	// a CFG_REQUEST, after Phase 1). Blocking ~10s on a CFG_REQUEST that never arrives
+	// only stalls us and leaves that DPD unacked — go straight to Quick Mode like Windows.
 	return s.keys, nil
 }
 
@@ -302,6 +311,7 @@ func (s *MainModeSession) sendMM1() error {
 		},
 		Payloads: []Payload{
 			saPayload,
+			&VendorIDPayload{Data: MSNTVendorIDBytes},
 			&VendorIDPayload{Data: NATTVendorIDBytes},
 			&VendorIDPayload{Data: DPDVendorIDBytes},
 			&VendorIDPayload{Data: XAUTHVendorIDBytes},
@@ -529,6 +539,7 @@ func (s *MainModeSession) deriveKeys() error {
 	s.keys = keys
 
 	if s.cfg.Debug {
+		log.Printf("[IKE] g^xy (DH shared secret, first 20 bytes): %x...", s.sharedSecret[:20])
 		log.Printf("[IKE] SKEYID:   %x", keys.SKEYID)
 		log.Printf("[IKE] SKEYID_d: %x", keys.SKEYID_d)
 		log.Printf("[IKE] SKEYID_a: %x", keys.SKEYID_a)
@@ -575,6 +586,22 @@ func (s *MainModeSession) sendMM5() error {
 	)
 	hashPayload := &HashPayload{Data: hashI}
 
+	// INITIAL_CONTACT tells the server to delete any existing SAs for this peer,
+	// ensuring stale sessions from prior connections don't block L2TP establishment.
+	// RFC 2407 §4.6.3.3: for an ISAKMP-protocol notify the SPI is the 16-byte cookie
+	// pair (CKY-I | CKY-R). With SPISize 0 many servers can't tell which peer's SAs to
+	// clear and ignore it, so stale SAs from our reconnect loop linger.
+	icSPI := make([]byte, 16)
+	copy(icSPI[:8], s.initiatorCookie[:])
+	copy(icSPI[8:], s.responderCookie[:])
+	initialContact := &NotifyPayload{
+		DOI:        1,
+		ProtocolID: ProtocolISAKMP,
+		SPISize:    16,
+		NotifyType: NotifyInitialContact,
+		SPI:        icSPI,
+	}
+
 	// Build packet
 	pkt := &ISAKMPPacket{
 		Header: ISAKMPHeader{
@@ -584,7 +611,7 @@ func (s *MainModeSession) sendMM5() error {
 			ExchangeType:    ExchangeMainMode,
 			Flags:           FlagEncryption,
 		},
-		Payloads: []Payload{idPayload, hashPayload},
+		Payloads: []Payload{idPayload, hashPayload, initialContact},
 	}
 
 	data, err := pkt.Marshal()
@@ -710,6 +737,362 @@ func (s *MainModeSession) recvMM6() error {
 	return nil
 }
 
+// --- XAuth exchange (Cisco draft-beaulieu-ike-xauth-02) ---
+
+// runXAuth handles the XAuth challenge-response after Phase 1:
+//   server → CFG_REQUEST (XAUTH_USER_NAME + XAUTH_USER_PASSWORD attrs)
+//   client → CFG_REPLY   (credentials)
+//   server → CFG_SET     (XAUTH_STATUS = 1)
+//   client → CFG_ACK
+func (s *MainModeSession) runXAuth() error {
+	deadline := time.Now().Add(10 * time.Second)
+	s.conn.SetReadDeadline(deadline)
+	defer s.conn.SetReadDeadline(time.Time{})
+
+	block, err := NewCipher(s.encAlg, s.keys.EncKey)
+	if err != nil {
+		return err
+	}
+
+	var msgID [4]byte
+	var iv []byte
+	var cfgType uint8
+	var xauthIdentifier uint16
+
+	for {
+		s.conn.SetReadDeadline(deadline)
+		raw, err := s.recvRaw()
+		if err != nil {
+			// timeout = server doesn't require XAuth
+			if s.cfg.Debug {
+				log.Printf("[XAUTH] no CFG_REQUEST (timeout or error: %v), skipping XAuth", err)
+			}
+			return nil
+		}
+		if len(raw) < ISAKMPHeaderSize {
+			continue
+		}
+
+		reqHdr, err := UnmarshalISAKMPHeader(raw)
+		if err != nil {
+			continue
+		}
+
+		// Drop strays from other sessions sharing :4500 (cookies don't match ours).
+		if reqHdr.InitiatorCookie != s.initiatorCookie || reqHdr.ResponderCookie != s.responderCookie {
+			if s.cfg.Debug {
+				log.Printf("[XAUTH] dropping stray packet (cookie mismatch): I=%x R=%x", reqHdr.InitiatorCookie, reqHdr.ResponderCookie)
+			}
+			continue
+		}
+
+		// XAUTH CFG_REQUEST is delivered via Informational exchange (Cisco draft-beaulieu-ike-xauth-02).
+		// DPD R_U_THERE is also Informational — distinguish by decrypting and checking for ModeCfg payload.
+		msgID = reqHdr.MessageID
+
+		// Derive per-message IV
+		iv = deriveQMIV(s.hashAlg, s.keys.IV, msgID[:], encBlockSize(s.encAlg))
+
+		enc := raw[ISAKMPHeaderSize:]
+		if len(enc) == 0 || len(enc)%block.BlockSize() != 0 {
+			continue
+		}
+		decrypted := make([]byte, len(enc))
+		NewCBCDecrypter(block, iv).CryptBlocks(decrypted, enc)
+
+		if s.cfg.Debug {
+			log.Printf("[XAUTH] request decrypted (%d bytes): %x", len(decrypted), decrypted)
+		}
+
+		// Parse payloads looking for Mode-Config
+		curType := reqHdr.NextPayload
+		offset := 0
+		for offset+4 <= len(decrypted) && curType != 0 {
+			nextPT := decrypted[offset]
+			payloadLen := int(binary.BigEndian.Uint16(decrypted[offset+2 : offset+4]))
+			if payloadLen < 4 || offset+payloadLen > len(decrypted) {
+				break
+			}
+			if PayloadType(curType) == PayloadTypeModeCfg && payloadLen >= 8 {
+				cfgType = decrypted[offset+4]
+				xauthIdentifier = binary.BigEndian.Uint16(decrypted[offset+6 : offset+8])
+				if s.cfg.Debug {
+					log.Printf("[XAUTH] CFG payload: type=%d identifier=%d", cfgType, xauthIdentifier)
+				}
+			}
+			curType = nextPT
+			offset += payloadLen
+		}
+
+		if cfgType != ModeCfgRequest {
+			if s.cfg.Debug {
+				log.Printf("[XAUTH] non-CFG_REQUEST (cfgType=%d, exchange=%d) — likely DPD R_U_THERE, continuing wait", cfgType, reqHdr.ExchangeType)
+			}
+			cfgType = 0
+			continue
+		}
+		if s.cfg.Debug {
+			log.Printf("[XAUTH] CFG_REQUEST received (msgID=%x identifier=%d)", msgID, xauthIdentifier)
+		}
+		break
+	}
+
+	// Build CFG_REPLY with credentials
+	replyAttrs := buildXAUTHCredAttrs([]byte(s.cfg.Username), []byte(s.cfg.Password))
+	cfgReplyBody := buildCFGPayload(ModeCfgReply, xauthIdentifier, replyAttrs)
+
+	// HASH = prf(SKEYID_a, msgID | cfgPayload)
+	hashVal := PRF(s.hashAlg, s.keys.SKEYID_a, append(msgID[:], cfgReplyBody...))
+
+	// Build plaintext: HASH | CFG_REPLY
+	hashPT := buildHashPayload(uint8(PayloadTypeModeCfg), hashVal)
+	cfgReplyBody[0] = 0 // nextPT = none
+	plain := append(hashPT, cfgReplyBody...)
+
+	// Encrypt reply with same IV (we derived iv from the request msgID)
+	encReply, err := s.encryptWithIV(plain, iv)
+	if err != nil {
+		return fmt.Errorf("XAUTH reply encrypt: %w", err)
+	}
+
+	replyPkt := s.buildInfoPkt(msgID, uint8(PayloadTypeHash), encReply)
+	if err := s.sendRaw(replyPkt); err != nil {
+		return fmt.Errorf("XAUTH reply send: %w", err)
+	}
+	if s.cfg.Debug {
+		log.Printf("[XAUTH] sent CFG_REPLY with credentials")
+	}
+
+	// Update IV: last block of our ciphertext
+	iv = s.nextIV(encReply)
+
+	// Receive XAUTH status (CFG_SET with XAUTH_STATUS) — filter strays and skip DPD until CFG_SET arrives.
+	statusDeadline := time.Now().Add(10 * time.Second)
+	var statusHdr *ISAKMPHeader
+	var statusMsgID [4]byte
+	var statusIV []byte
+	var statusDec []byte
+	for {
+		s.conn.SetReadDeadline(statusDeadline)
+		statusRaw, err := s.recvRaw()
+		if err != nil {
+			return fmt.Errorf("receiving XAUTH status: %w", err)
+		}
+		if len(statusRaw) < ISAKMPHeaderSize {
+			continue
+		}
+		h, err := UnmarshalISAKMPHeader(statusRaw)
+		if err != nil {
+			continue
+		}
+		if h.InitiatorCookie != s.initiatorCookie || h.ResponderCookie != s.responderCookie {
+			if s.cfg.Debug {
+				log.Printf("[XAUTH] dropping stray status packet (cookie mismatch)")
+			}
+			continue
+		}
+		statusHdr = h
+		statusMsgID = h.MessageID
+		statusIV = deriveQMIV(s.hashAlg, s.keys.IV, statusMsgID[:], encBlockSize(s.encAlg))
+		statusEnc := statusRaw[ISAKMPHeaderSize:]
+		if len(statusEnc) == 0 || len(statusEnc)%block.BlockSize() != 0 {
+			if s.cfg.Debug {
+				log.Printf("[XAUTH] status: bad encrypted length %d, continuing wait", len(statusEnc))
+			}
+			continue
+		}
+		statusDec = make([]byte, len(statusEnc))
+		NewCBCDecrypter(block, statusIV).CryptBlocks(statusDec, statusEnc)
+
+		// Verify this is a CFG_SET; otherwise (e.g., DPD R_U_THERE) keep waiting.
+		hasCfgSet := false
+		sCurT := h.NextPayload
+		sOff := 0
+		for sOff+4 <= len(statusDec) && sCurT != 0 {
+			nextPT := statusDec[sOff]
+			plen := int(binary.BigEndian.Uint16(statusDec[sOff+2 : sOff+4]))
+			if plen < 4 || sOff+plen > len(statusDec) {
+				break
+			}
+			if PayloadType(sCurT) == PayloadTypeModeCfg && plen >= 8 && statusDec[sOff+4] == ModeCfgSet {
+				hasCfgSet = true
+				break
+			}
+			sCurT = nextPT
+			sOff += plen
+		}
+		if !hasCfgSet {
+			if s.cfg.Debug {
+				log.Printf("[XAUTH] non-CFG_SET response (msgID=%x), continuing wait", statusMsgID)
+			}
+			continue
+		}
+		if s.cfg.Debug {
+			log.Printf("[XAUTH] CFG_SET received (msgID=%x)", statusMsgID)
+			log.Printf("[XAUTH] status decrypted (%d bytes): %x", len(statusDec), statusDec)
+		}
+		break
+	}
+
+	// Parse status — look for XAUTH_STATUS attribute
+	authOK := false
+	var statusCfgID uint16
+	sCurType := statusHdr.NextPayload
+	sOffset := 0
+	for sOffset+4 <= len(statusDec) && sCurType != 0 {
+		nextPT := statusDec[sOffset]
+		payloadLen := int(binary.BigEndian.Uint16(statusDec[sOffset+2 : sOffset+4]))
+		if payloadLen < 4 || sOffset+payloadLen > len(statusDec) {
+			break
+		}
+		if PayloadType(sCurType) == PayloadTypeModeCfg && payloadLen >= 8 {
+			statusCfgID = binary.BigEndian.Uint16(statusDec[sOffset+6 : sOffset+8])
+			// Walk attrs
+			attrOff := sOffset + 8
+			for attrOff+4 <= sOffset+payloadLen {
+				aType := binary.BigEndian.Uint16(statusDec[attrOff : attrOff+2])
+				aLen := int(binary.BigEndian.Uint16(statusDec[attrOff+2 : attrOff+4]))
+				if aType == XAUTHAttrStatus && aLen >= 2 {
+					status := binary.BigEndian.Uint16(statusDec[attrOff+4 : attrOff+6])
+					authOK = status != 0
+				}
+				attrOff += 4 + aLen
+			}
+		}
+		sCurType = nextPT
+		sOffset += payloadLen
+	}
+
+	if !authOK {
+		return fmt.Errorf("XAUTH authentication failed")
+	}
+	if s.cfg.Debug {
+		log.Printf("[XAUTH] authentication succeeded")
+	}
+
+	// Send CFG_ACK
+	ackAttrs := buildXAUTHStatusAttr(1)
+	cfgAckBody := buildCFGPayload(ModeCfgAck, statusCfgID, ackAttrs)
+	ackHashVal := PRF(s.hashAlg, s.keys.SKEYID_a, append(statusMsgID[:], cfgAckBody...))
+	ackHashPT := buildHashPayload(uint8(PayloadTypeModeCfg), ackHashVal)
+	cfgAckBody[0] = 0
+	ackPlain := append(ackHashPT, cfgAckBody...)
+
+	encAck, err := s.encryptWithIV(ackPlain, statusIV)
+	if err != nil {
+		return fmt.Errorf("XAUTH ACK encrypt: %w", err)
+	}
+	ackPkt := s.buildInfoPkt(statusMsgID, uint8(PayloadTypeHash), encAck)
+	if err := s.sendRaw(ackPkt); err != nil {
+		return fmt.Errorf("XAUTH ACK send: %w", err)
+	}
+	if s.cfg.Debug {
+		log.Printf("[XAUTH] sent CFG_ACK")
+	}
+
+	// Update Phase 1 IV for Quick Mode
+	s.keys.IV = s.nextIV(encAck)
+	return nil
+}
+
+func buildXAUTHCredAttrs(username, password []byte) []byte {
+	return buildTLVAttrs([]struct{ t uint16; v []byte }{
+		{XAUTHAttrUserName, username},
+		{XAUTHAttrUserPwd, password},
+	})
+}
+
+func buildXAUTHStatusAttr(status uint16) []byte {
+	b := make([]byte, 6)
+	binary.BigEndian.PutUint16(b[0:2], XAUTHAttrStatus)
+	binary.BigEndian.PutUint16(b[2:4], 2)
+	binary.BigEndian.PutUint16(b[4:6], status)
+	return b
+}
+
+func buildTLVAttrs(attrs []struct{ t uint16; v []byte }) []byte {
+	var out []byte
+	for _, a := range attrs {
+		hdr := make([]byte, 4)
+		binary.BigEndian.PutUint16(hdr[0:2], a.t)
+		binary.BigEndian.PutUint16(hdr[2:4], uint16(len(a.v)))
+		out = append(out, hdr...)
+		out = append(out, a.v...)
+	}
+	return out
+}
+
+// buildCFGPayload builds a Mode-Config payload body (with generic header).
+// nextPT is set to 0 (caller patches it if needed).
+func buildCFGPayload(cfgType uint8, identifier uint16, attrs []byte) []byte {
+	// Generic header(4) + cfgtype(1) + reserved(1) + identifier(2) + attrs
+	totalLen := 4 + 1 + 1 + 2 + len(attrs)
+	buf := make([]byte, totalLen)
+	buf[0] = 0 // nextPT placeholder
+	buf[1] = 0 // reserved
+	binary.BigEndian.PutUint16(buf[2:4], uint16(totalLen))
+	buf[4] = cfgType
+	buf[5] = 0
+	binary.BigEndian.PutUint16(buf[6:8], identifier)
+	copy(buf[8:], attrs)
+	return buf
+}
+
+func buildHashPayload(nextPT uint8, hash []byte) []byte {
+	totalLen := 4 + len(hash)
+	buf := make([]byte, totalLen)
+	buf[0] = nextPT
+	buf[1] = 0
+	binary.BigEndian.PutUint16(buf[2:4], uint16(totalLen))
+	copy(buf[4:], hash)
+	return buf
+}
+
+func (s *MainModeSession) encryptWithIV(plain []byte, iv []byte) ([]byte, error) {
+	block, err := NewCipher(s.encAlg, s.keys.EncKey)
+	if err != nil {
+		return nil, err
+	}
+	bs := block.BlockSize()
+	padLen := bs - (len(plain) % bs)
+	if padLen == bs {
+		padLen = 0
+	}
+	padded := make([]byte, len(plain)+padLen)
+	copy(padded, plain)
+	encrypted := make([]byte, len(padded))
+	NewCBCEncrypter(block, iv).CryptBlocks(encrypted, padded)
+	return encrypted, nil
+}
+
+func (s *MainModeSession) buildInfoPkt(msgID [4]byte, firstPayloadType uint8, encPayload []byte) []byte {
+	pkt := make([]byte, ISAKMPHeaderSize+len(encPayload))
+	copy(pkt[0:8], s.initiatorCookie[:])
+	copy(pkt[8:16], s.responderCookie[:])
+	pkt[16] = firstPayloadType
+	pkt[17] = ISAKMPVersion
+	pkt[18] = ExchangeInformational
+	pkt[19] = FlagEncryption
+	copy(pkt[20:24], msgID[:])
+	binary.BigEndian.PutUint32(pkt[24:28], uint32(len(pkt)))
+	copy(pkt[ISAKMPHeaderSize:], encPayload)
+	return pkt
+}
+
+func (s *MainModeSession) sendRaw(data []byte) error {
+	if s.floated {
+		data = WrapNATT(data)
+	}
+	_, err := s.conn.WriteToUDP(data, s.serverAddr)
+	if err != nil {
+		return err
+	}
+	if s.cfg.Debug {
+		log.Printf("[IKE] TX %d bytes to %s:\n%s", len(data), s.serverAddr, hexDump(data))
+	}
+	return nil
+}
+
 // --- Encryption helpers ---
 
 func (s *MainModeSession) encryptPayloads(data []byte) ([]byte, error) {
@@ -768,11 +1151,12 @@ func (s *MainModeSession) nextIV(encryptedData []byte) []byte {
 
 func (s *MainModeSession) floatToNATT() error {
 	oldConn := s.conn
-	srcPort := 4500
-	if la, ok := oldConn.LocalAddr().(*net.UDPAddr); ok && la.Port == 500 {
-		srcPort = 4500
-	}
-	newConn, err := net.ListenUDP("udp4", &net.UDPAddr{Port: srcPort})
+	// Bind an ephemeral local port, not 4500: reusing 4500 makes the NAT hand out
+	// the same public (IP,port) tuple every attempt, and servers that still hold
+	// stale SAs for that tuple (e.g. from a previous crashed session) silently
+	// drop the new session's ESP. A fresh tuple per attempt avoids that; RFC 3947
+	// responders learn our port from the floated packet anyway.
+	newConn, err := net.ListenUDP("udp4", &net.UDPAddr{Port: 0})
 	if err != nil {
 		return fmt.Errorf("binding :4500: %w", err)
 	}

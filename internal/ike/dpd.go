@@ -29,6 +29,9 @@ type DPDHandler struct {
 	// DPD sequence counter
 	seq uint32
 
+	// liveness returns a monotonic inbound-packet count (optional)
+	liveness func() uint64
+
 	// Signals
 	stop     chan struct{}
 	DeadCh   chan struct{} // closed when peer declared dead
@@ -54,6 +57,11 @@ type DPDConfig struct {
 	Timeout time.Duration
 	// MaxRetries before declaring peer dead (default: 3)
 	MaxRetries int
+
+	// Liveness returns a monotonic count of packets received from the peer.
+	// Any advance during a probe window proves the peer is alive, even if it
+	// doesn't implement DPD R-U-THERE-ACK (many L2TP servers don't). Optional.
+	Liveness func() uint64
 }
 
 // NewDPDHandler creates a DPD handler. Call Run() in a goroutine.
@@ -78,6 +86,7 @@ func NewDPDHandler(cfg DPDConfig) *DPDHandler {
 		encKey:          cfg.EncKey,
 		authKey:         cfg.AuthKey,
 		iv:              cfg.IV,
+		liveness:        cfg.Liveness,
 		stop:            make(chan struct{}),
 		DeadCh:          make(chan struct{}),
 	}
@@ -103,11 +112,24 @@ func (d *DPDHandler) Run(interval, timeout time.Duration, maxRetries int) {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
+	var lastRx uint64
+	if d.liveness != nil {
+		lastRx = d.liveness()
+	}
+
 	for {
 		select {
 		case <-d.stop:
 			return
 		case <-ticker.C:
+			// Only probe an idle tunnel. If any traffic arrived since the last
+			// tick, the peer is alive and we skip the probe (RFC 3706 on-demand).
+			if d.liveness != nil {
+				if cur := d.liveness(); cur != lastRx {
+					lastRx = cur
+					continue
+				}
+			}
 			if err := d.probe(timeout, maxRetries); err != nil {
 				if d.debug {
 					log.Printf("[DPD] peer declared dead: %v", err)
@@ -117,12 +139,20 @@ func (d *DPDHandler) Run(interval, timeout time.Duration, maxRetries int) {
 				}
 				return
 			}
+			if d.liveness != nil {
+				lastRx = d.liveness()
+			}
 		}
 	}
 }
 
 func (d *DPDHandler) probe(timeout time.Duration, maxRetries int) error {
 	seq := atomic.AddUint32(&d.seq, 1) & 0x7FFFFFFF
+
+	var startRx uint64
+	if d.liveness != nil {
+		startRx = d.liveness()
+	}
 
 	for attempt := 0; attempt < maxRetries; attempt++ {
 		if err := d.sendRUThere(seq); err != nil {
@@ -132,6 +162,11 @@ func (d *DPDHandler) probe(timeout time.Duration, maxRetries int) error {
 		deadline := time.Now().Add(timeout)
 		for time.Now().Before(deadline) {
 			time.Sleep(100 * time.Millisecond)
+			// Any inbound traffic since the probe started proves liveness, even
+			// if the peer never sends a DPD ACK (many L2TP servers don't).
+			if d.liveness != nil && d.liveness() != startRx {
+				return nil
+			}
 			stored := atomic.LoadUint32(&d.seq)
 			if stored&0x80000000 != 0 && stored&0x7FFFFFFF == seq {
 				atomic.StoreUint32(&d.seq, seq) // clear ack flag

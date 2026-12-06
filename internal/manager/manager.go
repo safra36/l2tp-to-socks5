@@ -44,6 +44,10 @@ type Manager struct {
 	// PPP negotiation result
 	pppConfig *ppp.IPCPConfig
 
+	// Kept after negotiation to answer the server's LCP Echo-Requests (its PPP
+	// keepalive); unanswered, the server stops forwarding IP while L2TP stays up.
+	lcp *ppp.LCPNegotiator
+
 	// Subsystems
 	espCh          *ikePkg.ESPChannel
 	l2tp           *l2tp.ControlPlane
@@ -108,10 +112,11 @@ func (m *Manager) Run() error {
 // connect establishes the full VPN tunnel. Returns when the tunnel drops.
 func (m *Manager) connect() error {
 	// --- 1. Create UDP connection ---
+	// IKE Main Mode MUST start on port 500; NAT float to 4500 happens during MM#3/4.
 	port := 500
-	if m.natDetected {
-		port = 4500
-	}
+	m.mu.Lock()
+	m.natDetected = false
+	m.mu.Unlock()
 
 	serverAddr, err := net.ResolveUDPAddr("udp", fmt.Sprintf("%s:%d", m.cfg.VPN.Server, port))
 	if err != nil {
@@ -149,6 +154,8 @@ func (m *Manager) connect() error {
 		Conn:        conn,
 		IKELifetime: m.cfg.VPN.IKELifetime,
 		Debug:       m.debug,
+		Username:    m.cfg.VPN.Username,
+		Password:    m.cfg.VPN.Password,
 	}
 
 	mm, err := ikePkg.NewMainModeSession(mmCfg)
@@ -157,7 +164,7 @@ func (m *Manager) connect() error {
 		return fmt.Errorf("creating IKE session: %w", err)
 	}
 	if _, err := mm.Run(); err != nil {
-		conn.Close()
+		mm.GetConn().Close() // may be a floated :4500 conn different from conn
 		return fmt.Errorf("IKE Phase 1: %w", err)
 	}
 
@@ -258,13 +265,30 @@ func (m *Manager) connect() error {
 	espCh.StartNATTKeepalive(20*time.Second, m.done)
 
 	// --- 5. L2TP Control Plane ---
-	// Build send/recv functions that wrap/unwraps L2TP in ESP
+	// L2TP runs inside ESP (transport mode IPsec); no plain-UDP :1701 socket needed.
+	// (Earlier code opened :1701 as a hole-punch for Windows RRAS quirks; that hack
+	//  sent malformed L2TP plaintext which can trigger anti-spoof drops on strict servers.)
 	l2tpSendFunc := func(data []byte) error {
 		return espCh.Send(data)
 	}
 
+	espRecvCh := make(chan []byte, 64)
+	go func() {
+		for {
+			data, err := espCh.Receive()
+			if err != nil {
+				return
+			}
+			espRecvCh <- data
+		}
+	}()
+
 	l2tpRecvFunc := func() ([]byte, error) {
-		return espCh.Receive()
+		data, ok := <-espRecvCh
+		if !ok {
+			return nil, fmt.Errorf("l2tp recv channel closed")
+		}
+		return data, nil
 	}
 
 	l2tpCP := l2tp.NewControlPlane(l2tp.ControlPlaneConfig{
@@ -446,6 +470,7 @@ func (m *Manager) connect() error {
 		Interval:        30 * time.Second,
 		Timeout:         5 * time.Second,
 		MaxRetries:      3,
+		Liveness:        espCh.RxCount,
 	}
 	m.mu.RUnlock()
 
@@ -471,18 +496,30 @@ func (m *Manager) connect() error {
 	log.Printf("  HTTP proxy:   %s", m.cfg.Proxy.HTTPBind)
 	log.Printf("  Health:       %s", m.cfg.Health.BindAddress)
 
-	// Wait for disconnect
+	// Wait for disconnect. An unexpected drop returns an error so Run() triggers
+	// reconnect; only m.done (shutdown) returns nil.
+	var dropErr error
 	select {
 	case <-m.done:
 		// Shutdown signal
 	case <-l2tpCP.DisconnectCh:
 		log.Printf("[manager] L2TP tunnel disconnected by server")
+		dropErr = fmt.Errorf("tunnel disconnected by server")
 	case <-dpdH.DeadCh:
 		log.Printf("[manager] DPD: peer declared dead")
+		dropErr = fmt.Errorf("DPD: peer declared dead")
 	}
 
 	// Connection dropped
 	m.established.Store(false)
+
+	// On a clean local shutdown (not a server/DPD drop), tell the server to
+	// release our session now via CDN+StopCCN, before we tear down the ESP
+	// channel it travels over. This avoids leaving stale sessions that can
+	// exhaust the account's concurrent-session limit.
+	if dropErr == nil {
+		l2tpCP.Disconnect()
+	}
 
 	// Cancel rekey timers
 	m.mu.Lock()
@@ -529,7 +566,7 @@ func (m *Manager) connect() error {
 
 	log.Printf("[manager] tunnel closed")
 
-	return nil
+	return dropErr
 }
 
 // l2tpReceiveLoop continuously receives L2TP PPP data frames and injects into netstack.
@@ -548,16 +585,30 @@ func (m *Manager) l2tpReceiveLoop(l2tpCP *l2tp.ControlPlane, vs *netstack.VPNSta
 				return
 			}
 
-			// Extract IP packet from PPP frame
-			ipPacket, err := ppp.ExtractIPPacket(frame)
+			proto, payload, err := ppp.DecodeFrame(frame)
 			if err != nil {
 				if m.debug {
-					log.Printf("[manager] PPP extract error: %v", err)
+					log.Printf("[manager] PPP decode error: %v", err)
 				}
 				continue
 			}
-			if len(ipPacket) > 0 {
-				vs.InjectPacket(ipPacket)
+
+			switch proto {
+			case ppp.ProtoIP:
+				if len(payload) > 0 {
+					vs.InjectPacket(payload)
+				}
+			case ppp.ProtoLCP:
+				// Answer the server's LCP keepalive (Echo-Request → Echo-Reply);
+				// without this the server stops forwarding IP after a few misses.
+				m.mu.RLock()
+				lcp := m.lcp
+				m.mu.RUnlock()
+				if lcp != nil {
+					if resp, herr := lcp.HandleMessage(payload); herr == nil && resp != nil {
+						_ = l2tpCP.SendDataFrame(resp)
+					}
+				}
 			}
 		}
 	}
@@ -591,6 +642,9 @@ func (m *Manager) negotiatePPP(l2tpCP *l2tp.ControlPlane) (*ppp.IPCPConfig, erro
 	// Build LCP negotiator
 	lcp := ppp.NewLCPNegotiator(uint16(m.cfg.VPN.MTU), m.debug)
 	lcpID := uint8(1)
+	m.mu.Lock()
+	m.lcp = lcp
+	m.mu.Unlock()
 
 	// Build auth negotiator
 	auth := ppp.NewAuthNegotiator(m.cfg.VPN.Username, m.cfg.VPN.Password, m.debug)
@@ -609,9 +663,15 @@ func (m *Manager) negotiatePPP(l2tpCP *l2tp.ControlPlane) (*ppp.IPCPConfig, erro
 	lcpDone := false
 	authDone := false
 	ipcpDone := false
+	ipcpID := uint8(1)
 
 	timer := time.NewTimer(30 * time.Second)
 	defer timer.Stop()
+
+	// RFC 1661 restart timer: retransmit our Configure-Request until the peer
+	// answers; the first one often races the server's session setup and is lost.
+	retransmit := time.NewTicker(3 * time.Second)
+	defer retransmit.Stop()
 
 	for {
 		select {
@@ -641,9 +701,10 @@ func (m *Manager) negotiatePPP(l2tpCP *l2tp.ControlPlane) (*ppp.IPCPConfig, erro
 						return nil, err
 					}
 				}
-				// Check if LCP is done (both sides acked)
-				if lcp.GetAuthProto() != 0 {
+				// LCP is Opened only once both directions have acked.
+				if lcp.IsConverged() {
 					lcpDone = true
+					auth.SetCHAPAlgorithm(lcp.GetCHAPAlgorithm())
 				}
 
 			case ppp.ProtoCHAP, ppp.ProtoPAP:
@@ -662,6 +723,11 @@ func (m *Manager) negotiatePPP(l2tpCP *l2tp.ControlPlane) (*ppp.IPCPConfig, erro
 						if m.debug {
 							log.Printf("[manager] PPP authentication complete")
 						}
+						// We drive IPCP: send our Configure-Request to get an IP.
+						if err := l2tpCP.SendDataFrame(ipcp.BuildConfigureRequest(ipcpID)); err != nil {
+							return nil, fmt.Errorf("sending initial IPCP req: %w", err)
+						}
+						ipcpID++
 					}
 				}
 
@@ -689,6 +755,28 @@ func (m *Manager) negotiatePPP(l2tpCP *l2tp.ControlPlane) (*ppp.IPCPConfig, erro
 					return nil, fmt.Errorf("IPCP config is nil after negotiation")
 				}
 				return cfg, nil
+			}
+
+		case <-retransmit.C:
+			// Retransmit whichever Configure-Request is still outstanding.
+			switch {
+			case !lcpDone:
+				lcpReq = lcp.BuildConfigureRequest(lcpID)
+				lcpID++
+				if err := l2tpCP.SendDataFrame(lcpReq); err != nil {
+					return nil, fmt.Errorf("retransmitting LCP req: %w", err)
+				}
+				if m.debug {
+					log.Printf("[manager] retransmitting LCP Configure-Request id=%d", lcpID-1)
+				}
+			case authDone && !ipcpDone:
+				if err := l2tpCP.SendDataFrame(ipcp.BuildConfigureRequest(ipcpID)); err != nil {
+					return nil, fmt.Errorf("retransmitting IPCP req: %w", err)
+				}
+				ipcpID++
+				if m.debug {
+					log.Printf("[manager] retransmitting IPCP Configure-Request id=%d", ipcpID-1)
+				}
 			}
 
 		case <-timer.C:

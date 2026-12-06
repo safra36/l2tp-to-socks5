@@ -53,7 +53,10 @@ func Load(path string) (*Config, error) {
 		return nil, fmt.Errorf("reading config file: %w", err)
 	}
 
-	f, err := ini.Load(data)
+	// IgnoreInlineComment: a value like Password = "p@ss##word" must keep its
+	// '#'; without this ini treats the rest of the line as a comment. Full-line
+	// comments still work.
+	f, err := ini.LoadSources(ini.LoadOptions{IgnoreInlineComment: true}, data)
 	if err != nil {
 		return nil, fmt.Errorf("parsing config file: %w", err)
 	}

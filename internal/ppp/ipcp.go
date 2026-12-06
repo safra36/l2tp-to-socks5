@@ -25,16 +25,19 @@ type IPCPNegotiator struct {
 	// Negotiated values
 	config *IPCPConfig
 
-	localID uint8
-	nakCount int
+	localID      uint8
+	nakCount     int
+	rejectedOpts map[uint8]bool
 }
 
 // NewIPCPNegotiator creates a new IPCP negotiator.
 func NewIPCPNegotiator(debug bool) *IPCPNegotiator {
 	return &IPCPNegotiator{
-		debug:       debug,
-		requestedIP: net.IPv4zero,
+		debug:        debug,
+		requestedIP:  net.IPv4zero,
 		requestedDNS: [2]net.IP{net.IPv4zero, net.IPv4zero},
+		config:       &IPCPConfig{},
+		rejectedOpts: make(map[uint8]bool),
 	}
 }
 
@@ -44,23 +47,17 @@ func (n *IPCPNegotiator) BuildConfigureRequest(id uint8) []byte {
 
 	var opts []LCPOption
 
-	// IP Address (option 3)
-	opts = append(opts, LCPOption{
-		Type: IPCPoptIPAddress,
-		Data: n.requestedIP.To4(),
-	})
-
-	// Primary DNS (option 129)
-	opts = append(opts, LCPOption{
-		Type: IPCPoptPrimaryDNS,
-		Data: n.requestedDNS[0].To4(),
-	})
-
-	// Secondary DNS (option 131)
-	opts = append(opts, LCPOption{
-		Type: IPCPoptSecondaryDNS,
-		Data: n.requestedDNS[1].To4(),
-	})
+	// IP Address (option 3) — 0.0.0.0 asks the server to assign.
+	if !n.rejectedOpts[IPCPoptIPAddress] {
+		opts = append(opts, LCPOption{Type: IPCPoptIPAddress, Data: n.requestedIP.To4()})
+	}
+	// Primary/Secondary DNS (options 129/131) — dropped if the server rejects them.
+	if !n.rejectedOpts[IPCPoptPrimaryDNS] {
+		opts = append(opts, LCPOption{Type: IPCPoptPrimaryDNS, Data: n.requestedDNS[0].To4()})
+	}
+	if !n.rejectedOpts[IPCPoptSecondaryDNS] {
+		opts = append(opts, LCPOption{Type: IPCPoptSecondaryDNS, Data: n.requestedDNS[1].To4()})
+	}
 
 	msg := &LCPMessage{
 		Code: IPCPCodeConfigureRequest,
@@ -204,7 +201,15 @@ func (n *IPCPNegotiator) handleConfigureReject(msg *LCPMessage) ([]byte, error) 
 	if n.debug {
 		log.Printf("[PPP/IPCP] Configure-Reject id=%d", msg.ID)
 	}
-	return nil, nil
+	opts, err := ParseLCPOptions(msg.Data)
+	if err != nil {
+		return nil, err
+	}
+	for _, opt := range opts {
+		n.rejectedOpts[opt.Type] = true
+	}
+	n.localID++
+	return n.BuildConfigureRequest(n.localID), nil
 }
 
 // GetConfig returns the negotiated IPCP configuration.

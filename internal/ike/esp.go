@@ -11,6 +11,7 @@ import (
 	"log"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -45,15 +46,31 @@ type ESPChannel struct {
 	outBlock cipher.Block
 	inBlock  cipher.Block
 
-	// Phase 1 keys for decrypting IKE notifications
+	// Phase 1 keys for decrypting/encrypting IKE notifications
 	phase1EncKey  []byte
+	phase1AuthKey []byte // SKEYID_a for DPD ACK HASH
 	phase1IV      []byte
 	phase1HashAlg uint16
 	phase1EncAlg  uint16
 
+	// Cookies for DPD ACK
+	initiatorCookie [8]byte
+	responderCookie [8]byte
+
+	// Pre-NAT IPs for inner UDP checksum pseudo-header (RFC 3948 §3.1.2)
+	localIP  net.IP
+	remoteIP net.IP
+
 	// Optional pcap writer for packet capture
 	pcap *PcapWriter
+
+	// Monotonic count of inbound packets, used as a liveness signal for DPD:
+	// any traffic from the peer (data, keepalive, IKE) proves it is alive.
+	rxCount atomic.Uint64
 }
+
+// RxCount returns the number of packets received from the peer so far.
+func (e *ESPChannel) RxCount() uint64 { return e.rxCount.Load() }
 
 // NewESPChannel creates a new ESP channel from the Phase 2 configuration.
 func NewESPChannel(cfg ESPChannelConfig, conn *net.UDPConn, serverAddr *net.UDPAddr, natT bool, debug bool) (*ESPChannel, error) {
@@ -78,12 +95,17 @@ func newESPChannel(cfg ESPChannelConfig, conn *net.UDPConn, serverAddr *net.UDPA
 		inAuthKey:     cfg.InAuthKey,
 		encAlg:        cfg.EncAlg,
 		authAlg:       cfg.AuthAlg,
-		natT:          natT,
-		phase1EncKey:  cfg.Phase1EncKey,
-		phase1IV:      cfg.Phase1IV,
-		phase1HashAlg: cfg.Phase1HashAlg,
-		phase1EncAlg:  cfg.Phase1EncAlg,
-		pcap:          pcap,
+		natT:            natT,
+		phase1EncKey:    cfg.Phase1EncKey,
+		phase1AuthKey:   cfg.Phase1AuthKey,
+		phase1IV:        cfg.Phase1IV,
+		phase1HashAlg:   cfg.Phase1HashAlg,
+		phase1EncAlg:    cfg.Phase1EncAlg,
+		initiatorCookie: cfg.InitiatorCookie,
+		responderCookie: cfg.ResponderCookie,
+		localIP:         cfg.LocalIP,
+		remoteIP:        cfg.RemoteIP,
+		pcap:            pcap,
 	}
 
 	var err error
@@ -109,13 +131,22 @@ func (e *ESPChannel) Encrypt(plaintext []byte) ([]byte, error) {
 		log.Printf("[ESP] L2TP plaintext (%d bytes):\n%s", len(plaintext), hexDump(plaintext))
 	}
 
-	// Transport-mode ESP wraps UDP/1701 + L2TP. Prepend inner UDP header.
-	udpHdr := make([]byte, 8)
-	binary.BigEndian.PutUint16(udpHdr[0:2], 1701) // src port
-	binary.BigEndian.PutUint16(udpHdr[2:4], 1701) // dst port
-	binary.BigEndian.PutUint16(udpHdr[4:6], uint16(8+len(plaintext)))
-	// checksum = 0 (IPv4 UDP checksum is optional; with NAT-T transport mode it's typically zero)
-	plaintext = append(udpHdr, plaintext...)
+	// Transport-mode ESP wraps UDP/1701 + L2TP. Prepend the inner UDP header and
+	// compute its checksum over the pre-NAT pseudo-header (our NAT-OA addresses),
+	// the same as the Windows client. A NAT-OA-honoring server validates against
+	// exactly these addresses; a zero checksum can trip incremental-fixup receivers
+	// (RFC 3948 §3.1.2) that then drop the inner datagram before L2TP ever sees it.
+	udpLen := uint16(8 + len(plaintext))
+	udpPkt := make([]byte, udpLen)
+	binary.BigEndian.PutUint16(udpPkt[0:2], 1701) // src port
+	binary.BigEndian.PutUint16(udpPkt[2:4], 1701) // dst port
+	binary.BigEndian.PutUint16(udpPkt[4:6], udpLen)
+	copy(udpPkt[8:], plaintext)
+	if e.localIP != nil && e.remoteIP != nil {
+		csum := udpChecksum(e.localIP.To4(), e.remoteIP.To4(), udpPkt)
+		binary.BigEndian.PutUint16(udpPkt[6:8], csum)
+	}
+	plaintext = udpPkt
 	if e.debug {
 		log.Printf("[ESP] inner-UDP+L2TP (%d bytes):\n%s", len(plaintext), hexDump(plaintext))
 	}
@@ -275,9 +306,7 @@ func (e *ESPChannel) Send(l2tpPacket []byte) error {
 	}
 
 	// RFC 3948: UDP-encapsulated ESP has NO non-ESP marker (marker is only for IKE on :4500).
-	if e.debug {
-		log.Printf("[ESP] TX %d bytes to %s:\n%s", len(espPacket), e.serverAddr, hexDump(espPacket))
-	}
+	log.Printf("[ESP] TX %d bytes to %s outSPI=%08x:\n%s", len(espPacket), e.serverAddr, e.outSPI, hexDump(espPacket))
 	_, err = e.conn.WriteToUDP(espPacket, e.serverAddr)
 	if err != nil {
 		return fmt.Errorf("sending ESP packet: %w", err)
@@ -296,41 +325,54 @@ func (e *ESPChannel) Receive() ([]byte, error) {
 	buf := make([]byte, 65536)
 
 	for {
-		n, _, err := e.conn.ReadFromUDP(buf)
+		n, from, err := e.conn.ReadFromUDP(buf)
 		if err != nil {
 			return nil, fmt.Errorf("reading ESP: %w", err)
 		}
+		e.rxCount.Add(1) // any inbound packet counts as peer liveness
 
 		data := buf[:n]
 
+		// Always log every received packet for diagnostics
+		first4 := uint32(0)
+		if len(data) >= 4 {
+			first4 = uint32(data[0])<<24 | uint32(data[1])<<16 | uint32(data[2])<<8 | uint32(data[3])
+		}
+		log.Printf("[ESP] RX raw %d bytes from %s first4=%08x inSPI=%08x", n, from, first4, e.inSPI)
+
 		// Skip NAT-T keepalive
 		if len(data) == 1 && data[0] == NATTKeepaliveByte {
-			if e.debug {
-				log.Printf("[ESP] RX NAT-T keepalive (%d byte)", n)
-			}
+			log.Printf("[ESP] RX NAT-T keepalive")
 			continue
 		}
 
-		// On NAT-T port, zero-prefixed packets are IKE (informational/DPD), not ESP — skip.
+		// On NAT-T port, zero-prefixed packets are IKE (informational/DPD), not ESP.
 		if e.natT && len(data) >= 4 && data[0] == 0 && data[1] == 0 && data[2] == 0 && data[3] == 0 {
-			if e.debug {
-				log.Printf("[ESP] RX IKE notification (%d bytes), skipping:\n%s", n, hexDump(data))
-				e.decryptNotification(data[4:]) // skip non-ESP marker
+			ikeData := data[4:] // skip non-ESP marker
+			// Drop strays from other sessions sharing :4500 — match cookies before decrypt.
+			if len(ikeData) >= 16 {
+				var iCookie, rCookie [8]byte
+				copy(iCookie[:], ikeData[0:8])
+				copy(rCookie[:], ikeData[8:16])
+				if iCookie != e.initiatorCookie || rCookie != e.responderCookie {
+					if e.debug {
+						log.Printf("[ESP] dropping stray IKE notification (cookie mismatch): I=%x R=%x", iCookie, rCookie)
+					}
+					continue
+				}
 			}
+			log.Printf("[ESP] RX IKE notification (%d bytes):\n%s", n, hexDump(data))
+			e.handleIKENotification(ikeData)
 			continue
 		}
 
 		// Check if this is an ESP packet (non-zero SPI)
 		if !IsESPHeader(data) {
-			if e.debug {
-				log.Printf("[ESP] RX non-ESP packet (%d bytes), skipping:\n%s", n, hexDump(data))
-			}
+			log.Printf("[ESP] RX non-ESP packet (%d bytes), skipping:\n%s", n, hexDump(data))
 			continue
 		}
 
-		if e.debug {
-			log.Printf("[ESP] RX %d bytes SPI=%x", len(data), data[:4])
-		}
+		log.Printf("[ESP] RX %d bytes SPI=%08x (expected inSPI=%08x)", len(data), first4, e.inSPI)
 
 		// Write to pcap if enabled
 		if e.pcap != nil {
@@ -339,14 +381,10 @@ func (e *ESPChannel) Receive() ([]byte, error) {
 
 		plaintext, err := e.Decrypt(data)
 		if err != nil {
-			if e.debug {
-				log.Printf("[ESP] decrypt error: %v", err)
-			}
+			log.Printf("[ESP] decrypt error: %v", err)
 			continue
 		}
-		if e.debug {
-			log.Printf("[ESP] decrypted %d bytes:\n%s", len(plaintext), hexDump(plaintext))
-		}
+		log.Printf("[ESP] decrypted %d bytes:\n%s", len(plaintext), hexDump(plaintext))
 
 		return plaintext, nil
 	}
@@ -466,6 +504,158 @@ func (e *ESPChannel) decryptNotification(ikeData []byte) {
 		curType = nextPayload
 		offset += payloadLen
 	}
+}
+
+// handleIKENotification decrypts an IKE notification and responds to DPD R_U_THERE.
+func (e *ESPChannel) handleIKENotification(ikeData []byte) {
+	e.decryptNotification(ikeData)
+
+	if len(ikeData) < ISAKMPHeaderSize || len(e.phase1EncKey) == 0 || len(e.phase1AuthKey) == 0 {
+		return
+	}
+
+	flags := ikeData[19]
+	if flags&0x01 == 0 {
+		return // not encrypted
+	}
+
+	msgIDBytes := ikeData[20:24]
+
+	encAlg := e.phase1EncAlg
+	if encAlg == 0 {
+		encAlg = EncAlg3DES_CBC
+	}
+	hashAlg := e.phase1HashAlg
+	if hashAlg == 0 {
+		hashAlg = HashAlgSHA1
+	}
+
+	block, err := NewCipher(encAlg, e.phase1EncKey)
+	if err != nil {
+		return
+	}
+	bs := block.BlockSize()
+	encrypted := ikeData[ISAKMPHeaderSize:]
+	if len(encrypted) == 0 || len(encrypted)%bs != 0 {
+		return
+	}
+	iv := deriveQMIV(hashAlg, e.phase1IV, msgIDBytes, bs)
+	decrypted := make([]byte, len(encrypted))
+	NewCBCDecrypter(block, iv).CryptBlocks(decrypted, encrypted)
+
+	// Find NOTIFY payload; first payload type is in ISAKMP header byte 16.
+	curType := ikeData[16]
+	offset := 0
+	var dpdSeq uint32
+	foundDPD := false
+	for offset+4 <= len(decrypted) && curType != 0 {
+		nextPT := decrypted[offset]
+		payloadLen := int(binary.BigEndian.Uint16(decrypted[offset+2 : offset+4]))
+		if payloadLen < 4 || offset+payloadLen > len(decrypted) {
+			break
+		}
+		if curType == 11 && payloadLen >= 12 { // Notify
+			notifyType := binary.BigEndian.Uint16(decrypted[offset+10 : offset+12])
+			if notifyType == NotifyRUThere {
+				// DPD sequence number is in the notify data (after DOI+proto+spisize+type+spi)
+				spiSize := int(decrypted[offset+9])
+				dataOff := offset + 12 + spiSize
+				if dataOff+4 <= offset+payloadLen {
+					dpdSeq = binary.BigEndian.Uint32(decrypted[dataOff : dataOff+4])
+					foundDPD = true
+				}
+			}
+		}
+		curType = nextPT
+		offset += payloadLen
+	}
+
+	if !foundDPD {
+		return
+	}
+
+	log.Printf("[ESP] RX DPD R_U_THERE seq=%d, sending ACK", dpdSeq)
+	if err := e.sendDPDAck(msgIDBytes, dpdSeq, hashAlg, encAlg, iv); err != nil {
+		log.Printf("[ESP] DPD ACK send error: %v", err)
+	}
+}
+
+// sendDPDAck sends an IKE R_U_THERE_ACK Informational response.
+func (e *ESPChannel) sendDPDAck(msgID []byte, seq uint32, hashAlg, encAlg uint16, iv []byte) error {
+	seqBytes := make([]byte, 4)
+	binary.BigEndian.PutUint32(seqBytes, seq)
+
+	spi := make([]byte, 16)
+	copy(spi[:8], e.initiatorCookie[:])
+	copy(spi[8:], e.responderCookie[:])
+
+	// Build NOTIFY body (without generic header) for HASH computation
+	// NOTIFY body: DOI(4) + ProtocolID(1) + SPISize(1) + NotifyType(2) + SPI(16) + data(4)
+	notifyBody := make([]byte, 4+1+1+2+16+4)
+	binary.BigEndian.PutUint32(notifyBody[0:4], 1)       // DOI
+	notifyBody[4] = 1                                    // ProtocolID = ISAKMP
+	notifyBody[5] = 16                                   // SPISize
+	binary.BigEndian.PutUint16(notifyBody[6:8], NotifyRUThereAck)
+	copy(notifyBody[8:24], spi)
+	binary.BigEndian.PutUint32(notifyBody[24:28], seq)
+
+	// HASH = prf(SKEYID_a, M-ID | notify_body_with_header)
+	// The notify payload with generic header: [nextPT=0][reserved=0][len(2)][body...]
+	notifyWithHdr := make([]byte, 4+len(notifyBody))
+	notifyWithHdr[0] = 0
+	notifyWithHdr[1] = 0
+	binary.BigEndian.PutUint16(notifyWithHdr[2:4], uint16(4+len(notifyBody)))
+	copy(notifyWithHdr[4:], notifyBody)
+
+	hashInput := append(msgID, notifyWithHdr...)
+	hashVal := PRF(hashAlg, e.phase1AuthKey, hashInput)
+
+	// Build payloads: HASH | NOTIFY
+	// HASH payload: [nextPT=11][0][len(2)][hash_data]
+	hashPayloadLen := 4 + len(hashVal)
+	notifyPayloadLen := len(notifyWithHdr)
+	plain := make([]byte, hashPayloadLen+notifyPayloadLen)
+	plain[0] = 11 // nextPT = Notify
+	plain[1] = 0
+	binary.BigEndian.PutUint16(plain[2:4], uint16(hashPayloadLen))
+	copy(plain[4:], hashVal)
+	copy(plain[hashPayloadLen:], notifyWithHdr)
+
+	// Encrypt with IV derived from this msgID (same IV used to decrypt the request)
+	block, err := NewCipher(encAlg, e.phase1EncKey)
+	if err != nil {
+		return err
+	}
+	bs := block.BlockSize()
+	padLen := bs - (len(plain) % bs)
+	if padLen == bs {
+		padLen = 0
+	}
+	padded := make([]byte, len(plain)+padLen)
+	copy(padded, plain)
+	encrypted := make([]byte, len(padded))
+	NewCBCEncrypter(block, iv).CryptBlocks(encrypted, padded)
+
+	// Build ISAKMP packet
+	var msgIDArr [4]byte
+	copy(msgIDArr[:], msgID)
+
+	pkt := make([]byte, ISAKMPHeaderSize+len(encrypted))
+	copy(pkt[0:8], e.initiatorCookie[:])
+	copy(pkt[8:16], e.responderCookie[:])
+	pkt[16] = 8    // NextPayload = Hash
+	pkt[17] = 0x10 // Version 1.0
+	pkt[18] = ExchangeInformational
+	pkt[19] = FlagEncryption
+	copy(pkt[20:24], msgIDArr[:])
+	binary.BigEndian.PutUint32(pkt[24:28], uint32(len(pkt)))
+
+	copy(pkt[ISAKMPHeaderSize:], encrypted)
+
+	// Wrap with non-ESP marker for NAT-T port
+	out := WrapNATT(pkt)
+	_, err = e.conn.WriteToUDP(out, e.serverAddr)
+	return err
 }
 
 func notifyTypeName(t uint16) string {
@@ -648,4 +838,31 @@ func (e *ESPChannel) StartNATTKeepalive(interval time.Duration, stop <-chan stru
 // Close closes the ESP channel (no-op for now, conn lifecycle is managed separately).
 func (e *ESPChannel) Close() {
 	// The underlying UDP conn is shared and managed by the manager
+}
+
+// udpChecksum computes the IPv4 UDP checksum over (pseudo-header || udpPkt).
+// udpPkt is the full UDP datagram (header + payload) with the checksum field zeroed.
+func udpChecksum(srcIP, dstIP net.IP, udpPkt []byte) uint16 {
+	var sum uint32
+	add := func(b []byte) {
+		for i := 0; i+1 < len(b); i += 2 {
+			sum += uint32(b[i])<<8 | uint32(b[i+1])
+		}
+		if len(b)%2 == 1 {
+			sum += uint32(b[len(b)-1]) << 8
+		}
+	}
+	add(srcIP)
+	add(dstIP)
+	sum += 17                  // protocol = UDP
+	sum += uint32(len(udpPkt)) // UDP length
+	add(udpPkt)
+	for sum>>16 != 0 {
+		sum = (sum & 0xffff) + (sum >> 16)
+	}
+	cs := uint16(^sum)
+	if cs == 0 {
+		cs = 0xffff
+	}
+	return cs
 }

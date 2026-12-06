@@ -724,7 +724,7 @@ const (
 	// NAT-T draft-ietf-ipsec-nat-t-ike-02 (Windows, strongSwan default)
 	EncapModeUDPTunnelDraft    uint16 = 61443
 	EncapModeUDPTransportDraft uint16 = 61444
-	// NAT-T RFC 3947
+	// NAT-T RFC 3947 §4: Tunnel=3, Transport=4
 	EncapModeUDPTunnelRFC    uint16 = 3
 	EncapModeUDPTransportRFC uint16 = 4
 )

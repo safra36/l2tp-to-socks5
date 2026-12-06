@@ -9,6 +9,7 @@ import (
 	"crypto/sha1"
 	"crypto/sha256"
 	"fmt"
+	"log"
 )
 
 // PRF computes the Pseudo-Random Function as used in IKEv1.
@@ -160,35 +161,36 @@ type Phase2KeyMaterial struct {
 func DerivePhase2Keys(hashAlg uint16, skeyidD, nonceI, nonceR []byte,
 	protocol uint8, spi uint32, encAlg uint16, authAlg uint16) (*Phase2KeyMaterial, error) {
 
-	// KEYMAT = PRF(SKEYID_d, protocol | SPI | Ni_b | Nr_b)
-	buf := make([]byte, 0, 1+4+len(nonceI)+len(nonceR))
-	buf = append(buf, protocol)
+	// body = protocol | SPI | Ni_b | Nr_b  (shared by all Ki)
 	spiBytes := make([]byte, 4)
 	spiBytes[0] = byte(spi >> 24)
 	spiBytes[1] = byte(spi >> 16)
 	spiBytes[2] = byte(spi >> 8)
 	spiBytes[3] = byte(spi)
-	buf = append(buf, spiBytes...)
-	buf = append(buf, nonceI...)
-	buf = append(buf, nonceR...)
+	body := make([]byte, 0, 1+4+len(nonceI)+len(nonceR))
+	body = append(body, protocol)
+	body = append(body, spiBytes...)
+	body = append(body, nonceI...)
+	body = append(body, nonceR...)
 
 	encNeeded := espEncKeyLength(encAlg)
 	authNeeded := espAuthKeyLength(authAlg)
 	totalNeeded := encNeeded + authNeeded
 
+	log.Printf("[crypto] Phase2 KEYMAT: proto=%02x spi=%08x Ni=%x Nr=%x body=%x",
+		protocol, spi, nonceI, nonceR, body)
+
 	prfOut := PRFOutputSize(hashAlg)
 	var keymat []byte
 
-	// K1 = PRF(SKEYID_d, protocol | SPI | Ni_b | Nr_b)
-	k := PRF(hashAlg, skeyidD, buf)
+	// RFC 2409 §5.5: K1 = prf(SKEYID_d, body); K(n+1) = prf(SKEYID_d, K(n) | body).
+	k := PRF(hashAlg, skeyidD, body)
 	keymat = append(keymat, k...)
 
-	// Extend if needed
 	for len(keymat) < totalNeeded {
-		// K(n+1) = PRF(SKEYID_d, K(n) | protocol | SPI | Ni_b | Nr_b)
-		nextBuf := make([]byte, 0, len(k)+len(buf))
+		nextBuf := make([]byte, 0, len(k)+len(body))
 		nextBuf = append(nextBuf, k...)
-		nextBuf = append(nextBuf, buf...)
+		nextBuf = append(nextBuf, body...)
 		k = PRF(hashAlg, skeyidD, nextBuf)
 		keymat = append(keymat, k...)
 	}
@@ -198,6 +200,7 @@ func DerivePhase2Keys(hashAlg uint16, skeyidD, nonceI, nonceR []byte,
 		AuthKey: keymat[encNeeded : encNeeded+authNeeded],
 	}
 
+	log.Printf("[crypto] Phase2 KEYMAT result: encKey=%x authKey=%x", km.EncKey, km.AuthKey)
 	_ = prfOut // used for clarity
 	return km, nil
 }

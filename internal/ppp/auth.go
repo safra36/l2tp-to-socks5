@@ -2,18 +2,29 @@ package ppp
 
 import (
 	"crypto/md5"
+	"crypto/rand"
 	"encoding/binary"
 	"fmt"
 	"log"
 )
 
-// AuthNegotiator handles PPP authentication (PAP and CHAP).
+// AuthNegotiator handles PPP authentication (PAP and CHAP/MS-CHAPv2).
 type AuthNegotiator struct {
 	username string
 	password string
 	debug    bool
 
+	// chapAlgorithm selects the CHAP variant the peer negotiated via LCP
+	// (0x05=MD5, 0x81=MS-CHAPv2); 0 defaults to MD5.
+	chapAlgorithm uint8
+
 	authenticated bool
+}
+
+// SetCHAPAlgorithm records the CHAP algorithm negotiated in LCP so the
+// challenge handler picks MD5 or MS-CHAPv2.
+func (a *AuthNegotiator) SetCHAPAlgorithm(algo uint8) {
+	a.chapAlgorithm = algo
 }
 
 // NewAuthNegotiator creates a new PPP authenticator.
@@ -55,6 +66,9 @@ func (a *AuthNegotiator) handleCHAP(data []byte) ([]byte, error) {
 
 	switch code {
 	case CHAPCodeChallenge:
+		if a.chapAlgorithm == CHAPAlgorithmMSCHAPv2 {
+			return a.handleMSCHAPv2Challenge(id, data[4:])
+		}
 		return a.handleCHAPChallenge(id, data[4:])
 	case CHAPCodeSuccess:
 		a.authenticated = true
@@ -114,6 +128,50 @@ func (a *AuthNegotiator) handleCHAPChallenge(id byte, challengeData []byte) ([]b
 
 	if a.debug {
 		log.Printf("[PPP/CHAP] sending response for user %q", a.username)
+	}
+
+	return EncodeFrame(ProtoCHAP, msg), nil
+}
+
+// handleMSCHAPv2Challenge answers an MS-CHAP-v2 Challenge (RFC 2759 §6).
+// The challenge value is the 16-byte Authenticator Challenge; the response
+// carries our random Peer Challenge and the 24-byte NT-Response.
+func (a *AuthNegotiator) handleMSCHAPv2Challenge(id byte, challengeData []byte) ([]byte, error) {
+	if len(challengeData) < 1 {
+		return nil, fmt.Errorf("MS-CHAPv2 challenge too short")
+	}
+	valueSize := int(challengeData[0])
+	if valueSize != 16 || len(challengeData) < 1+16 {
+		return nil, fmt.Errorf("MS-CHAPv2 challenge value must be 16 bytes, got %d", valueSize)
+	}
+
+	var authenticatorChallenge, peerChallenge [16]byte
+	copy(authenticatorChallenge[:], challengeData[1:17])
+	if _, err := rand.Read(peerChallenge[:]); err != nil {
+		return nil, fmt.Errorf("generating peer challenge: %w", err)
+	}
+
+	ntResponse := generateNTResponse(authenticatorChallenge, peerChallenge, a.username, a.password)
+
+	// MS-CHAP2-Response value (49 bytes): Peer-Challenge(16) | Reserved(8) |
+	// NT-Response(24) | Flags(1).
+	const valueLen = 49
+	value := make([]byte, valueLen)
+	copy(value[0:16], peerChallenge[:])
+	copy(value[24:48], ntResponse[:])
+	value[48] = 0
+
+	// CHAP Response packet: code | id | length(2) | value-size(1) | value | name.
+	msg := make([]byte, 4+1+valueLen+len(a.username))
+	msg[0] = CHAPCodeResponse
+	msg[1] = id
+	binary.BigEndian.PutUint16(msg[2:4], uint16(len(msg)))
+	msg[4] = valueLen
+	copy(msg[5:], value)
+	copy(msg[5+valueLen:], []byte(a.username))
+
+	if a.debug {
+		log.Printf("[PPP/MS-CHAPv2] responding to challenge id=%d user=%q", id, a.username)
 	}
 
 	return EncodeFrame(ProtoCHAP, msg), nil

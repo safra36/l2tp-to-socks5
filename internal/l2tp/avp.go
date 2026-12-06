@@ -188,10 +188,12 @@ func NewAssignedTunnelIDAVP(id uint16) *AVP {
 }
 
 // NewRxWindowSizeAVP creates a Receive-Window-Size AVP.
+// RFC 2661 §4.4.3: the M bit for this AVP MUST be 0. Strict servers (e.g. MikroTik)
+// silently drop a control message whose mandatory bit violates the spec.
 func NewRxWindowSizeAVP(size uint16) *AVP {
 	val := make([]byte, 2)
 	binary.BigEndian.PutUint16(val, size)
-	return &AVP{Mandatory: true, AttrType: AVPTypeRxWindowSize, Value: val}
+	return &AVP{AttrType: AVPTypeRxWindowSize, Value: val}
 }
 
 // NewTieBreakerAVP creates a Tie-Breaker AVP with a random 8-byte value.
@@ -204,9 +206,9 @@ func NewTieBreakerAVP() *AVP {
 }
 
 // NewVendorNameAVP creates a Vendor-Name AVP.
-// Some L2TP servers require this AVP in SCCRQ.
+// RFC 2661 §4.4.4: M-bit MUST be 0 (informational only).
 func NewVendorNameAVP(name string) *AVP {
-	return &AVP{Mandatory: true, AttrType: AVPTypeVendorName, Value: []byte(name)}
+	return &AVP{AttrType: AVPTypeVendorName, Value: []byte(name)}
 }
 
 // NewFirmwareRevisionAVP creates a Firmware-Revision AVP.
